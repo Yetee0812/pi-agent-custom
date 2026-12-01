@@ -12,7 +12,6 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   AlertTriangle,
   ArrowDown,
-  Bot,
   Box,
   Brain,
   Check,
@@ -26,7 +25,6 @@ import {
   ShieldAlert,
   Square,
   Terminal,
-  User,
   Wrench,
   X,
   XCircle,
@@ -264,19 +262,21 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
 function ReasoningPart({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="my-1.5 rounded-lg border border-zinc-800/90 bg-zinc-900/70">
+    <div className="my-2 overflow-hidden rounded-lg border border-[#E2E7EE] bg-[#F8FAFC]">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-400 hover:text-zinc-200"
+        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#5C6676] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
       >
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-        <Brain className="h-3.5 w-3.5 text-indigo-400" />
-        <span>思考过程</span>
-        <span className="ml-auto font-mono text-[10px] text-zinc-500">{text.length} chars</span>
+        <Brain className="h-3.5 w-3.5 text-[#1D4ED8]" />
+        <span className="font-medium text-[#374151]">思考过程</span>
+        <span className="ml-auto font-mono text-[11px] tabular-nums text-[#8892A2]">
+          {text.length} 字
+        </span>
       </button>
       {open && (
-        <div className="border-t border-zinc-800/80 px-3 py-2 font-mono text-xs whitespace-pre-wrap text-zinc-400">
+        <div className="border-t border-[#E2E7EE] bg-[#FFFFFF] px-3.5 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[#4B5563]">
           {text}
         </div>
       )}
@@ -300,59 +300,69 @@ function ToolCallFallback(props: {
         ? props.result
         : JSON.stringify(props.result, null, 2);
 
+  const railAccent = isRunning
+    ? "border-l-[#1D4ED8]"
+    : props.isError
+      ? "border-l-[#BE123C]"
+      : "border-l-[#0F766E]";
+
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/70">
+    <div
+      className={`my-2.5 overflow-hidden rounded-lg border border-[#DCE2EA] border-l-[3px] bg-[#F8FAFC] ${railAccent}`}
+    >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-zinc-800/40"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-[#F1F5F9]"
       >
         {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
         )}
-        <Terminal className="h-3.5 w-3.5 text-sky-400" />
-        <span className="font-mono font-medium text-zinc-200">{props.toolName}</span>
-        <span className="truncate font-mono text-[11px] text-zinc-500">
-          {JSON.stringify(props.args ?? {}).slice(0, 90)}
+        <Terminal className="h-3.5 w-3.5 shrink-0 text-[#475569]" />
+        <span className="font-mono font-semibold text-[#141923]">{props.toolName}</span>
+        <span className="truncate font-mono text-[11px] text-[#64748B]">
+          {JSON.stringify(props.args ?? {}).slice(0, 88)}
         </span>
         <span className="ml-auto shrink-0">
           {isRunning ? (
-            <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+            <span className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-[#EEF3FC] px-1.5 py-0.5 text-[11px] font-medium text-[#1D4ED8]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#1D4ED8]" />
               执行中
             </span>
           ) : props.isError ? (
-            <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
-              <XCircle className="h-3 w-3" /> 失败
+            <span className="inline-flex items-center gap-1 rounded border border-[#FECDD3] bg-[#FFF1F2] px-1.5 py-0.5 text-[11px] font-medium text-[#BE123C]">
+              <XCircle className="h-3 w-3" />
+              失败
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-              <CheckCircle2 className="h-3 w-3" /> 完成
+            <span className="inline-flex items-center gap-1 rounded border border-[#A7F3D0] bg-[#ECFDF5] px-1.5 py-0.5 text-[11px] font-medium text-[#0F766E]">
+              <CheckCircle2 className="h-3 w-3" />
+              完成
             </span>
           )}
         </span>
       </button>
 
       {expanded && (
-        <div className="space-y-2 border-t border-zinc-800/80 bg-zinc-950/80 p-3 text-xs">
+        <div className="space-y-3 border-t border-[#E2E7EE] bg-[#FFFFFF] p-3 text-xs">
           <div>
-            <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-              Arguments
-            </div>
-            <pre className="max-h-48 overflow-auto rounded bg-zinc-900 p-2 font-mono text-[11px] text-zinc-300">
+            <div className="mb-1 text-[11px] font-medium text-[#5C6676]">调用参数</div>
+            <pre className="max-h-48 overflow-auto rounded-md border border-[#E2E7EE] bg-[#F1F4F7] p-2.5 font-mono text-[11px] leading-relaxed text-[#1E293B]">
               {JSON.stringify(props.args ?? {}, null, 2)}
             </pre>
           </div>
           {resultText && (
             <div>
-              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                {isRunning ? "Live Output" : "Result"}
+              <div className="mb-1 text-[11px] font-medium text-[#5C6676]">
+                {isRunning ? "实时输出" : "执行结果"}
               </div>
               <pre
-                className={`max-h-72 overflow-auto rounded p-2 font-mono text-[11px] whitespace-pre-wrap ${
-                  props.isError ? "bg-rose-950/40 text-rose-200" : "bg-zinc-900 text-zinc-300"
+                className={`max-h-72 overflow-auto rounded-md border p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap ${
+                  props.isError
+                    ? "border-[#FECDD3] bg-[#FFF1F2] text-[#9F1239]"
+                    : "border-[#E2E7EE] bg-[#F1F4F7] text-[#1E293B]"
                 }`}
               >
                 {resultText}
@@ -398,46 +408,53 @@ function ToolConfirmationPart({
   };
 
   return (
-    <div className="my-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
-      <div className="mb-2 flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-          <ShieldAlert className="h-4 w-4" />
-          高危工具审批请求：<span className="font-mono text-amber-100">{data.name}</span>
+    <div className="my-3 rounded-lg border border-[#F3D19C] border-l-[3px] border-l-[#D97706] bg-[#FFFDF7] p-4">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-[#9A3412]">
+          <ShieldAlert className="h-4 w-4 text-[#D97706]" />
+          <span>需要人工审批</span>
+          <code className="rounded border border-[#F5D0A0] bg-[#FEF3C7] px-1.5 py-0.5 font-mono text-[11px] text-[#78350F]">
+            {data.name}
+          </code>
         </div>
         {data.resolved && (
-          <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300">已处理</span>
+          <span className="rounded border border-[#DCE2EA] bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-medium text-[#5C6676]">
+            已处理
+          </span>
         )}
       </div>
-      <pre className="mb-3 max-h-40 overflow-auto rounded-lg border border-amber-500/20 bg-zinc-950/80 p-2.5 font-mono text-[11px] text-zinc-200">
+      <pre className="mb-3 max-h-40 overflow-auto rounded-md border border-[#F3DFC1] bg-[#FFFFFF] p-2.5 font-mono text-[11px] leading-relaxed text-[#1E293B]">
         {JSON.stringify(data.input, null, 2)}
       </pre>
 
       {!data.resolved && (
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <input
             type="text"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="可选：填写批准或拒绝原因..."
-            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+            placeholder="可选：填写批准或拒绝备注"
+            className="w-full rounded-md border border-[#E5C99B] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#141923] placeholder:text-[#94A3B8] focus:border-[#D97706] focus:outline-none"
           />
-          {err && <div className="text-xs text-rose-300">{err}</div>}
-          <div className="flex gap-2">
+          {err && <div className="text-xs text-[#BE123C]">{err}</div>}
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               disabled={submitting}
               onClick={() => void decide("allow")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#0F766E] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#115E59] disabled:opacity-50"
             >
-              <CheckCircle2 className="h-3.5 w-3.5" /> 允许执行 (Allow)
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              允许执行
             </button>
             <button
               type="button"
               disabled={submitting}
               onClick={() => void decide("deny")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-1.5 text-xs font-medium text-[#BE123C] transition hover:bg-[#FFE4E6] disabled:opacity-50"
             >
-              <XCircle className="h-3.5 w-3.5" /> 拒绝 (Deny)
+              <XCircle className="h-3.5 w-3.5" />
+              拒绝
             </button>
           </div>
         </div>
@@ -481,17 +498,22 @@ function CustomToolPart({
   };
 
   return (
-    <div className="my-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-4">
-      <div className="mb-2 flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300">
-          <Wrench className="h-4 w-4" />
-          Custom Tool 回调挂起：<span className="font-mono text-indigo-100">{data.name}</span>
+    <div className="my-3 rounded-lg border border-[#BFDBFE] border-l-[3px] border-l-[#1D4ED8] bg-[#F7FAFF] p-4">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-[#1E3A8A]">
+          <Wrench className="h-4 w-4 text-[#1D4ED8]" />
+          <span>等待自定义工具回调</span>
+          <code className="rounded border border-[#BFDBFE] bg-[#EEF3FC] px-1.5 py-0.5 font-mono text-[11px] text-[#1D4ED8]">
+            {data.name}
+          </code>
         </div>
         {data.resolved && (
-          <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300">已回传</span>
+          <span className="rounded border border-[#DCE2EA] bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-medium text-[#5C6676]">
+            已回传
+          </span>
         )}
       </div>
-      <pre className="mb-3 max-h-40 overflow-auto rounded-lg border border-indigo-500/20 bg-zinc-950/80 p-2.5 font-mono text-[11px] text-zinc-200">
+      <pre className="mb-3 max-h-40 overflow-auto rounded-md border border-[#DCE6F7] bg-[#FFFFFF] p-2.5 font-mono text-[11px] leading-relaxed text-[#1E293B]">
         {JSON.stringify(data.input, null, 2)}
       </pre>
 
@@ -503,26 +525,26 @@ function CustomToolPart({
             onChange={(e) => setContent(e.target.value)}
             required
             placeholder='输入回调结果（文本或 JSON），例如 {"status": "ok"}'
-            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none"
+            className="w-full rounded-md border border-[#CBD7EB] bg-[#FFFFFF] px-3 py-2 font-mono text-xs text-[#141923] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none"
           />
-          {err && <div className="text-xs text-rose-300">{err}</div>}
-          <div className="flex items-center justify-between">
-            <label className="flex items-center gap-1.5 text-xs text-zinc-300">
+          {err && <div className="text-xs text-[#BE123C]">{err}</div>}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-xs text-[#475569]">
               <input
                 type="checkbox"
                 checked={isError}
                 onChange={(e) => setIsError(e.target.checked)}
-                className="rounded border-zinc-600 bg-zinc-900"
+                className="rounded border-[#CBD5E1] accent-[#1D4ED8]"
               />
-              标记为错误结果 (is_error)
+              标记为错误结果
             </label>
             <button
               type="submit"
               disabled={submitting || !content.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />
-              {submitting ? "唤醒中..." : "回传并唤醒推理"}
+              {submitting ? "唤醒中..." : "回传并继续"}
             </button>
           </div>
         </form>
@@ -541,13 +563,9 @@ function MarkdownText() {
 
 function UserMessageItem() {
   return (
-    <MessagePrimitive.Root className="flex justify-end py-1.5">
-      <div className="max-w-[82%] rounded-2xl rounded-tr-sm border border-indigo-500/25 bg-indigo-600/20 px-4 py-2.5 text-sm text-zinc-100">
-        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-indigo-300/80">
-          <User className="h-3 w-3" />
-          <span>You</span>
-        </div>
-        <div className="whitespace-pre-wrap leading-relaxed">
+    <MessagePrimitive.Root className="flex justify-end py-3">
+      <div className="max-w-[82%] rounded-xl rounded-tr-sm border border-[#D8E4FA] bg-[#EEF3FC] px-4 py-2.5 text-[14.5px] leading-relaxed text-[#141923]">
+        <div className="whitespace-pre-wrap">
           <MessagePrimitive.Parts />
         </div>
       </div>
@@ -559,12 +577,15 @@ function AssistantMessageItem() {
   const [copied, setCopied] = useState(false);
 
   return (
-    <MessagePrimitive.Root className="group flex items-start gap-3 py-2">
-      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-indigo-400">
-        <Bot className="h-4 w-4" />
+    <MessagePrimitive.Root className="group flex items-start gap-3 py-3.5">
+      <div
+        aria-hidden="true"
+        className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#DCE2EA] bg-[#F5F7F9] font-mono text-[10px] font-semibold text-[#1D4ED8]"
+      >
+        AI
       </div>
       <div className="min-w-0 flex-1">
-        <div className="rounded-2xl rounded-tl-sm border border-zinc-800/80 bg-zinc-900/60 px-4 py-3 text-sm text-zinc-100">
+        <div className="text-[#141923]">
           <MessagePrimitive.Parts
             components={{
               Text: MarkdownText,
@@ -577,27 +598,30 @@ function AssistantMessageItem() {
                   tool_confirmation: ToolConfirmationPart as never,
                   custom_tool: CustomToolPart as never,
                   sandbox_status: ({ data }: { data: { status: string; detail?: string } }) => (
-                    <div className="my-1.5 flex">
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-0.5 text-[11px] text-zinc-400">
-                        <Box className="h-3 w-3 text-sky-400" />
-                        沙箱 → <strong className="text-zinc-200">{data.status}</strong>
-                        {data.detail && <span className="text-zinc-500">({data.detail})</span>}
+                    <div className="my-2 flex">
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E7EE] bg-[#F8FAFC] px-2.5 py-1 text-[11px] text-[#5C6676]">
+                        <Box className="h-3 w-3 text-[#0369A1]" />
+                        <span>沙箱状态变更：</span>
+                        <strong className="font-mono font-medium text-[#141923]">
+                          {data.status}
+                        </strong>
+                        {data.detail && <span className="text-[#8892A2]">({data.detail})</span>}
                       </span>
                     </div>
                   ),
                   session_error: ({ data }: { data: { code: string; message: string } }) => (
-                    <div className="my-2 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="my-2.5 flex items-start gap-2.5 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-2.5 text-xs text-[#9F1239]">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#BE123C]" />
                       <div>
                         <div className="font-mono font-semibold">{data.code}</div>
-                        <div>{data.message}</div>
+                        <div className="mt-0.5 leading-relaxed">{data.message}</div>
                       </div>
                     </div>
                   ),
                   interrupt: () => (
-                    <div className="my-1.5">
-                      <span className="rounded-full border border-rose-500/20 bg-rose-500/10 px-2.5 py-0.5 text-[11px] text-rose-300">
-                        已中断当前执行（user.interrupt）
+                    <div className="my-2">
+                      <span className="inline-flex items-center rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-2.5 py-1 text-[11px] font-medium text-[#BE123C]">
+                        已手动中断当前执行
                       </span>
                     </div>
                   ),
@@ -609,17 +633,21 @@ function AssistantMessageItem() {
 
         <ActionBarPrimitive.Root
           hideWhenRunning
-          className="mt-1 flex items-center gap-1 opacity-0 transition group-hover:opacity-100"
+          className="mt-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100"
         >
           <ActionBarPrimitive.Copy
             onClick={() => {
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             }}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
           >
-            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            {copied ? "已复制" : "复制"}
+            {copied ? (
+              <Check className="h-3 w-3 text-[#0F766E]" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            {copied ? "已复制" : "复制回复"}
           </ActionBarPrimitive.Copy>
         </ActionBarPrimitive.Root>
       </div>
@@ -728,19 +756,14 @@ export function AssistantThread({
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadPrimitive.Root className="relative flex min-h-0 flex-1 flex-col">
+      <ThreadPrimitive.Root className="relative flex min-h-0 flex-1 flex-col bg-[#FFFFFF]">
         <ThreadPrimitive.Viewport className="min-h-0 flex-1 overflow-y-auto scroll-smooth">
-          <div className="mx-auto flex w-full max-w-4xl flex-col px-4 py-6">
+          <div className="mx-auto flex w-full max-w-[780px] flex-col px-5 py-6">
             <ThreadPrimitive.Empty>
-              <div className="my-16 text-center">
-                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-indigo-400">
-                  <Bot className="h-6 w-6" />
-                </div>
-                <h3 className="text-sm font-semibold text-zinc-200">
-                  会话已就绪 · Powered by assistant-ui
-                </h3>
-                <p className="mt-1 text-xs text-zinc-500">
-                  0 容器冷启动：纯对话和 Brain 内置工具直接执行，首次调 bash/文件工具时自动懒启隔离容器。
+              <div className="my-12 rounded-xl border border-[#E2E7EE] bg-[#F8FAFC] p-6">
+                <h3 className="text-base font-semibold text-[#141923]">会话已准备就绪</h3>
+                <p className="mt-1.5 max-w-xl text-[13px] leading-relaxed text-[#5C6676]">
+                  在下方输入问题、代码任务或上传参考文件。纯对话和联网搜索直接由决策内核处理；当任务需要运行命令或修改项目文件时，系统会自动拉起独立隔离的 Docker 沙箱容器。
                 </p>
               </div>
             </ThreadPrimitive.Empty>
@@ -755,30 +778,34 @@ export function AssistantThread({
         </ThreadPrimitive.Viewport>
 
         {/* Smart Scroll-to-Bottom Button */}
-        <ThreadPrimitive.ScrollToBottom className="absolute bottom-32 right-6 flex h-8 w-8 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900/90 text-zinc-300 shadow-lg hover:bg-zinc-800 disabled:hidden">
+        <ThreadPrimitive.ScrollToBottom
+          aria-label="滚动到底部"
+          className="absolute bottom-36 right-6 flex h-8 w-8 items-center justify-center rounded-full border border-[#CBD4E1] bg-[#FFFFFF] text-[#374151] shadow-[0_2px_8px_rgba(15,23,42,0.1)] transition hover:bg-[#F5F7F9] disabled:hidden"
+        >
           <ArrowDown className="h-4 w-4" />
         </ThreadPrimitive.ScrollToBottom>
 
         {/* Composer */}
-        <div className="border-t border-zinc-800 bg-zinc-900/40 px-4 py-3">
-          <div className="mx-auto max-w-4xl">
+        <div className="shrink-0 border-t border-[#E2E7EE] bg-[#FAFBFD] px-4 py-3.5">
+          <div className="mx-auto max-w-[780px]">
             {attachments.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-1.5">
                 {attachments.map((att) => (
                   <span
                     key={att.id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-300"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs text-[#374151]"
                   >
                     {att.type === "image" ? (
-                      <ImageIcon className="h-3 w-3 text-indigo-400" />
+                      <ImageIcon className="h-3.5 w-3.5 text-[#1D4ED8]" />
                     ) : (
-                      <Paperclip className="h-3 w-3 text-sky-400" />
+                      <Paperclip className="h-3.5 w-3.5 text-[#0369A1]" />
                     )}
-                    <span className="max-w-40 truncate font-mono text-[11px]">{att.filename}</span>
+                    <span className="max-w-44 truncate font-mono text-[11px]">{att.filename}</span>
                     <button
                       type="button"
+                      aria-label={`移除 ${att.filename}`}
                       onClick={() => onRemoveAttachment(att.id)}
-                      className="text-zinc-500 hover:text-rose-400"
+                      className="text-[#8892A2] transition hover:text-[#BE123C]"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -788,29 +815,30 @@ export function AssistantThread({
             )}
 
             {sendError && (
-              <div className="mb-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
+              <div className="mb-2 rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-3 py-1.5 text-xs text-[#BE123C]">
                 {sendError}
               </div>
             )}
 
-            <ComposerPrimitive.Root className="rounded-xl border border-zinc-700/80 bg-zinc-950 p-2 focus-within:border-indigo-500/70">
+            <ComposerPrimitive.Root className="rounded-xl border border-[#CBD4E1] bg-[#FFFFFF] p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition focus-within:border-[#1D4ED8] focus-within:ring-2 focus-within:ring-[#1D4ED8]/10">
               <ComposerPrimitive.Input
                 disabled={isArchived}
                 rows={2}
                 placeholder={
                   isArchived
-                    ? "该会话已归档"
+                    ? "该会话已归档，无法继续发送消息"
                     : isRunning
-                      ? "运行中：输入插话 (steer) 或排队 (follow_up)，或点击右侧停止..."
-                      : "输入任务或问题，Enter 发送 / Shift+Enter 换行..."
+                      ? "任务运行中：可输入插话纠偏或排队，或点击右侧停止"
+                      : "输入任务或问题，Enter 发送，Shift + Enter 换行"
                 }
-                className="w-full resize-none bg-transparent px-2 py-1 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-[#141923] placeholder:text-[#8892A2] focus:outline-none disabled:cursor-not-allowed disabled:text-[#94A3B8]"
               />
 
-              <div className="mt-1.5 flex items-center justify-between border-t border-zinc-800/80 pt-2">
-                <div className="flex items-center gap-1.5">
-                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200">
-                    <ImageIcon className="h-3.5 w-3.5" /> 图片
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#EDF1F5] pt-2">
+                <div className="flex items-center gap-1">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[#5C6676] transition hover:bg-[#F1F5F9] hover:text-[#141923]">
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    图片
                     <input
                       type="file"
                       accept="image/*"
@@ -818,8 +846,9 @@ export function AssistantThread({
                       onChange={(e) => void handleAttachFile(e, true)}
                     />
                   </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200">
-                    <Paperclip className="h-3.5 w-3.5" /> 文件
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[#5C6676] transition hover:bg-[#F1F5F9] hover:text-[#141923]">
+                    <Paperclip className="h-3.5 w-3.5" />
+                    文件
                     <input
                       type="file"
                       className="hidden"
@@ -831,25 +860,27 @@ export function AssistantThread({
                     <select
                       value={sendMode}
                       onChange={(e) => onSendModeChange(e.target.value as "steer" | "follow_up")}
-                      className="ml-2 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300"
+                      className="ml-1.5 rounded-md border border-[#D4DCE6] bg-[#F8FAFC] px-2 py-1 text-[11px] text-[#374151] focus:border-[#1D4ED8] focus:outline-none"
                     >
-                      <option value="steer">插话纠偏 (steer)</option>
-                      <option value="follow_up">本轮后排队 (follow_up)</option>
+                      <option value="steer">立即插话纠偏</option>
+                      <option value="follow_up">本轮结束后排队</option>
                     </select>
                   )}
                 </div>
 
                 <div className="flex items-center gap-2">
                   {isRunning && (
-                    <ComposerPrimitive.Cancel className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25">
-                      <Square className="h-3 w-3 fill-current" /> 停止
+                    <ComposerPrimitive.Cancel className="inline-flex items-center gap-1.5 rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-3 py-1.5 text-xs font-medium text-[#BE123C] transition hover:bg-[#FFE4E6]">
+                      <Square className="h-3 w-3 fill-current" />
+                      停止
                     </ComposerPrimitive.Cancel>
                   )}
                   <ComposerPrimitive.Send
                     disabled={isArchived}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF] disabled:opacity-40"
                   >
-                    <Send className="h-3.5 w-3.5" /> 发送
+                    <Send className="h-3.5 w-3.5" />
+                    发送
                   </ComposerPrimitive.Send>
                 </div>
               </div>
