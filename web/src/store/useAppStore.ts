@@ -53,7 +53,7 @@ interface AppStore {
 export const useAppStore = create<AppStore>((set) => ({
   activeTab: "workbench",
   activeSessionId: null,
-  showWorkspacePanel: true,
+  showWorkspacePanel: typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   authModalOpen: false,
   streams: {},
 

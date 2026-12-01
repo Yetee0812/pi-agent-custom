@@ -1,14 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, FolderOpen, MessageSquare, Plus, Trash2 } from "lucide-react";
+import { Archive, FolderOpen, PanelLeft, Plus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { connectSessionSSE } from "../api/sse";
-import type { ModelTier } from "../api/types";
+import type { ModelTier, SandboxStatus } from "../api/types";
 import { useAppStore } from "../store/useAppStore";
 import { AssistantThread, type PendingAttachment } from "./AssistantThread";
 import { CreateSessionModal } from "./CreateSessionModal";
 import { ConnectionBadge, SandboxStatusBadge, SessionStatusBadge } from "./StatusBadge";
 import { WorkspacePanel } from "./WorkspacePanel";
+
+const SANDBOX_SHORT_LABEL: Record<SandboxStatus, string> = {
+  cold: "容器未启动",
+  starting: "容器启动中",
+  running: "容器运行中",
+  paused: "容器已休眠",
+  destroyed: "容器已回收",
+  failed: "容器异常",
+};
 
 export function ChatWorkbench() {
   const qc = useQueryClient();
@@ -26,6 +35,7 @@ export function ChatWorkbench() {
   } = useAppStore();
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const [sendMode, setSendMode] = useState<"steer" | "follow_up">("steer");
   const [selectedTier, setSelectedTier] = useState<ModelTier | "">("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -85,113 +95,169 @@ export function ChatWorkbench() {
     },
   });
 
-  return (
-    <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* Left: Sessions List */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950/70">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2.5">
-          <span className="text-xs font-semibold text-zinc-300">会话列表 ({sessions.length})</span>
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-3.5 w-3.5" /> 新建
-          </button>
+  const renderSessionList = () => (
+    <>
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#E2E7EE] px-3.5">
+        <div className="flex items-center gap-2">
+          <h2 className="text-[13px] font-semibold text-[#141923]">会话</h2>
+          <span className="rounded bg-[#E5EAF0] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#5C6676] tabular-nums">
+            {sessions.length}
+          </span>
         </div>
+        <button
+          type="button"
+          onClick={() => setCreateOpen(true)}
+          className="inline-flex items-center gap-1 rounded-md bg-[#1D4ED8] px-2.5 py-1.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          新建
+        </button>
+      </div>
 
-        <div className="flex-1 space-y-1 overflow-y-auto p-2">
-          {sessions.length === 0 ? (
-            <div className="px-2 py-8 text-center text-xs text-zinc-500">
-              暂无会话，点击右上角「新建」快速开始
-            </div>
-          ) : (
-            sessions.map((s) => {
-              const st = streams[s.id];
-              const status = st?.sessionStatus ?? s.status;
-              const sb = st?.sandboxStatus ?? s.sandbox_status;
-              const selected = s.id === activeSessionId;
-              return (
+      <div className="flex-1 space-y-1 overflow-y-auto p-2">
+        {sessions.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[#D3DCE6] bg-[#FFFFFF]/70 px-3 py-6 text-left text-xs leading-relaxed text-[#5C6676]">
+            还没有活跃会话。点击右上角「新建」即可毫秒级创建会话。
+          </div>
+        ) : (
+          sessions.map((s) => {
+            const st = streams[s.id];
+            const status = st?.sessionStatus ?? s.status;
+            const sb = st?.sandboxStatus ?? s.sandbox_status;
+            const selected = s.id === activeSessionId;
+            return (
+              <div
+                key={s.id}
+                className={`group relative rounded-lg border px-2.5 py-2 transition ${
+                  selected
+                    ? "border-[#CBD7EB] bg-[#FFFFFF] shadow-[0_1px_2px_rgba(15,23,42,0.05)]"
+                    : "border-transparent hover:border-[#E2E7EE] hover:bg-[#FFFFFF]/70"
+                }`}
+              >
+                {selected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-2 left-0 top-2 w-[2.5px] rounded-r-full bg-[#1D4ED8]"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSessionId(s.id);
+                    setMobileSessionsOpen(false);
+                  }}
+                  className="w-full text-left"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`truncate font-mono text-xs font-medium ${
+                        selected ? "text-[#141923]" : "text-[#374151]"
+                      }`}
+                    >
+                      {s.id.slice(0, 14)}
+                    </span>
+                    <span
+                      title={status}
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        status === "running"
+                          ? "animate-pulse bg-[#1D4ED8]"
+                          : status === "waiting_input"
+                            ? "animate-pulse bg-[#D97706]"
+                            : status === "archived"
+                              ? "bg-[#94A3B8]"
+                              : "bg-[#0F766E]"
+                      }`}
+                    />
+                  </div>
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-[#64748B]">
+                    <span className="truncate">{SANDBOX_SHORT_LABEL[sb] ?? sb}</span>
+                    <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#8892A2]">
+                      {new Date(s.created_at).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                </button>
+
                 <div
-                  key={s.id}
-                  className={`group rounded-lg border p-2.5 transition ${
-                    selected
-                      ? "border-indigo-500/40 bg-indigo-500/10"
-                      : "border-transparent hover:border-zinc-800 hover:bg-zinc-900/70"
+                  className={`mt-1.5 flex items-center justify-end gap-1 border-t border-[#EDF1F5] pt-1 ${
+                    selected ? "flex" : "hidden group-hover:flex"
                   }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setActiveSessionId(s.id)}
-                    className="w-full text-left"
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="flex items-center gap-1.5 truncate font-mono text-xs font-medium text-zinc-200">
-                        <MessageSquare className="h-3 w-3 shrink-0 text-indigo-400" />
-                        {s.id.slice(0, 14)}
-                      </span>
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          status === "running"
-                            ? "animate-pulse bg-indigo-400"
-                            : status === "waiting_input"
-                              ? "animate-pulse bg-amber-400"
-                              : status === "archived"
-                                ? "bg-zinc-600"
-                                : "bg-emerald-400"
-                        }`}
-                      />
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-500">
-                      <span className="truncate font-mono">sb: {sb}</span>
-                      <span>
-                        {new Date(s.created_at).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                    </div>
-                  </button>
-
-                  <div className="mt-1.5 hidden items-center justify-end gap-1 group-hover:flex">
-                    {status !== "archived" && (
-                      <button
-                        type="button"
-                        title="归档（销毁容器、保留工作区）"
-                        onClick={() => archiveMut.mutate(s.id)}
-                        className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-amber-300"
-                      >
-                        <Archive className="h-3 w-3" />
-                      </button>
-                    )}
+                  {status !== "archived" && (
                     <button
                       type="button"
-                      title="永久删除（销毁容器并删工作区）"
-                      onClick={() => deleteMut.mutate(s.id)}
-                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                      title="归档（销毁容器、保留工作区）"
+                      onClick={() => archiveMut.mutate(s.id)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#64748B] transition hover:bg-[#FEF7EC] hover:text-[#B45309]"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <Archive className="h-3 w-3" />
+                      归档
                     </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    title="永久删除（销毁容器并删除工作区）"
+                    onClick={() => deleteMut.mutate(s.id)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#64748B] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    删除
+                  </button>
                 </div>
-              );
-            })
-          )}
-        </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      {/* Desktop Left Sidebar: Sessions List */}
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-[#E2E7EE] bg-[#F5F7F9] md:flex">
+        {renderSessionList()}
       </aside>
 
-      {/* Center: assistant-ui Thread */}
-      <main className="flex min-w-0 flex-1 flex-col bg-zinc-950">
+      {/* Mobile Drawer for Sessions */}
+      {mobileSessionsOpen && (
+        <div className="fixed inset-0 z-40 flex md:hidden">
+          <div className="flex h-full w-72 max-w-[82vw] flex-col border-r border-[#DCE2EA] bg-[#F5F7F9] shadow-xl">
+            {renderSessionList()}
+          </div>
+          <button
+            type="button"
+            aria-label="关闭会话列表"
+            onClick={() => setMobileSessionsOpen(false)}
+            className="flex-1 bg-[#141923]/25 backdrop-blur-[1px]"
+          />
+        </div>
+      )}
+
+      {/* Center: Pure Daylight Editorial Thread */}
+      <main className="flex min-w-0 flex-1 flex-col bg-[#FFFFFF]">
         {activeSession && activeStream ? (
           <>
-            <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/40 px-4 py-2.5">
+            <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E2E7EE] bg-[#FFFFFF] px-4 py-2">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-xs font-semibold text-zinc-200">
+                <button
+                  type="button"
+                  onClick={() => setMobileSessionsOpen(true)}
+                  title="切换会话"
+                  className="inline-flex items-center justify-center rounded-md border border-[#DCE2EA] bg-[#F8FAFC] p-1.5 text-[#475569] hover:bg-[#EDF1F7] md:hidden"
+                >
+                  <PanelLeft className="h-4 w-4" />
+                </button>
+                <span className="font-mono text-xs font-semibold text-[#141923]">
                   {activeSession.id}
                 </span>
                 <SessionStatusBadge status={activeStream.sessionStatus} />
                 <SandboxStatusBadge status={activeStream.sandboxStatus} />
-                <ConnectionBadge status={activeStream.connectionStatus} />
+                <span className="hidden sm:inline-flex">
+                  <ConnectionBadge status={activeStream.connectionStatus} />
+                </span>
               </div>
 
               <div className="flex items-center gap-2">
@@ -199,24 +265,25 @@ export function ChatWorkbench() {
                   value={selectedTier}
                   onChange={(e) => setSelectedTier(e.target.value as ModelTier | "")}
                   title="会话内即时切换思考深度档位"
-                  className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                  className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs text-[#374151] transition hover:border-[#B6C3D4] focus:border-[#1D4ED8] focus:outline-none"
                 >
                   <option value="">默认档位</option>
-                  <option value="lite">lite（低思考/极速）</option>
-                  <option value="pro">pro（中等思考）</option>
-                  <option value="max">max（深度推理）</option>
+                  <option value="lite">lite 极速思考</option>
+                  <option value="pro">pro 标准推理</option>
+                  <option value="max">max 深度推理</option>
                 </select>
 
                 <button
                   type="button"
                   onClick={toggleWorkspacePanel}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs ${
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                     showWorkspacePanel
-                      ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
-                      : "border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                      ? "border-[#BFDBFE] bg-[#EEF3FC] text-[#1D4ED8]"
+                      : "border-[#D4DCE6] bg-[#FFFFFF] text-[#374151] hover:bg-[#F5F7F9]"
                   }`}
                 >
-                  <FolderOpen className="h-3.5 w-3.5" /> 工作区
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  工作区
                 </button>
               </div>
             </header>
@@ -234,25 +301,46 @@ export function ChatWorkbench() {
             />
           </>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-            <h2 className="text-base font-semibold text-zinc-200">开始一个新的 Agent 会话</h2>
-            <p className="mt-1 max-w-md text-xs text-zinc-500">
-              底座采用脑手分离设计：创建会话零容器冷启动，仅在执行代码或读写沙箱文件时按需拉起隔离 Docker 容器。
-            </p>
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500"
-            >
-              <Plus className="h-4 w-4" /> 新建 Session
-            </button>
+          <div className="flex flex-1 flex-col">
+            <div className="flex h-12 items-center border-b border-[#E2E7EE] px-4 md:hidden">
+              <button
+                type="button"
+                onClick={() => setMobileSessionsOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#DCE2EA] px-2.5 py-1 text-xs text-[#374151]"
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+                会话列表
+              </button>
+            </div>
+            <div className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-12">
+              <h1 className="text-xl font-semibold tracking-tight text-[#141923]">
+                开始一个新的 Agent 会话
+              </h1>
+              <p className="mt-2 max-w-md text-sm leading-relaxed text-[#5C6676]">
+                创建会话不启动任何容器，纯对话与内置工具直接响应；仅在需要执行命令或读写代码文件时按需拉起隔离 Docker 沙箱。
+              </p>
+              <div className="mt-6">
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.22)] transition hover:bg-[#1E40AF]"
+                >
+                  <Plus className="h-4 w-4" />
+                  新建会话
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </main>
 
       {/* Right: Host-side Workspace Explorer */}
       {activeSession && showWorkspacePanel && (
-        <WorkspacePanel sessionId={activeSession.id} refreshSignal={workspaceTick} />
+        <WorkspacePanel
+          sessionId={activeSession.id}
+          refreshSignal={workspaceTick}
+          onClose={toggleWorkspacePanel}
+        />
       )}
 
       <CreateSessionModal

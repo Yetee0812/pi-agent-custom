@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Paperclip, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { FileRecord, SessionRecord } from "../api/types";
 
@@ -10,6 +10,9 @@ interface CreateSessionModalProps {
   onCreated: (session: SessionRecord) => void;
 }
 
+const SELECT_CLS =
+  "w-full rounded-md border border-[#CBD4E1] bg-[#FFFFFF] px-3 py-2 text-xs text-[#141923] transition focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/10";
+
 export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionModalProps) {
   const qc = useQueryClient();
   const [agentId, setAgentId] = useState("");
@@ -17,6 +20,16 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
   const [mountedFiles, setMountedFiles] = useState<FileRecord[]>([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    if (open) {
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+  }, [open, onClose]);
 
   const agentsQ = useQuery({
     queryKey: ["agents"],
@@ -95,37 +108,47 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-        <div className="mb-4 flex items-center justify-between">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-lg overflow-hidden rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+        <div className="flex items-start justify-between border-b border-[#E2E7EE] px-6 py-4">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">新建 Session</h2>
-            <p className="text-xs text-zinc-400">
-              毫秒级创建（0 容器冷启动）；仅首次调用沙箱工具时按需启动容器
+            <h2 className="text-sm font-semibold text-[#141923]">新建会话</h2>
+            <p className="mt-0.5 text-xs text-[#5C6676]">
+              毫秒级初始化且不启动容器；仅在首次调用沙箱工具时按需拉起容器
             </p>
           </div>
           <button
+            type="button"
+            aria-label="关闭弹窗"
             onClick={onClose}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            className="rounded-md p-1 text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4">
+        <div className="space-y-4 p-6">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">选择 Agent（脑）</label>
+            <label className="mb-1.5 block text-xs font-medium text-[#374151]">
+              选择 Agent（决策内核）
+            </label>
             <select
               value={agentId || agents[0]?.id || ""}
               onChange={(e) => setAgentId(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className={SELECT_CLS}
             >
               {agents.length === 0 ? (
-                <option value="">（暂无 Agent，创建时将自动生成默认 Agent）</option>
+                <option value="">（暂无 Agent，创建时自动初始化默认配置）</option>
               ) : (
                 agents.map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.name} (v{a.latest_version} · {a.current?.model_ref ?? a.current?.model_tier ?? "pro"})
+                    {a.name} (v{a.latest_version} /{" "}
+                    {a.current?.model_ref ?? a.current?.model_tier ?? "pro"})
                   </option>
                 ))
               )}
@@ -133,20 +156,21 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              选择 Environment（手 / 沙箱模板）
+            <label className="mb-1.5 block text-xs font-medium text-[#374151]">
+              选择沙箱模板（执行环境）
             </label>
             <select
               value={envId || envs[0]?.id || ""}
               onChange={(e) => setEnvId(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className={SELECT_CLS}
             >
               {envs.length === 0 ? (
-                <option value="">（暂无 Environment，创建时将自动生成默认 Alpine 断网环境）</option>
+                <option value="">（暂无模板，创建时自动初始化默认 Alpine 断网环境）</option>
               ) : (
                 envs.map((e) => (
                   <option key={e.id} value={e.id}>
-                    {e.name} (v{e.latest_version} · {e.current?.base_image} · net:{e.current?.networking.mode})
+                    {e.name} (v{e.latest_version} / {e.current?.base_image} / net:
+                    {e.current?.networking.mode})
                   </option>
                 ))
               )}
@@ -155,26 +179,35 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
 
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <label className="text-xs font-medium text-zinc-300">
-                预挂载输入文件（写入 /workspace/inputs/，不启容器）
+              <label className="text-xs font-medium text-[#374151]">
+                预挂载输入文件（写入 /workspace/inputs/）
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700">
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#D4DCE6] bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-[#374151] transition hover:bg-[#EDF1F7]">
                 <Paperclip className="h-3 w-3" />
                 {uploading ? "上传中..." : "上传文件"}
-                <input type="file" className="hidden" onChange={handleFileUpload} disabled={uploading} />
+                <input
+                  type="file"
+                  className="hidden"
+                  onChange={handleFileUpload}
+                  disabled={uploading}
+                />
               </label>
             </div>
             {mountedFiles.length > 0 && (
-              <div className="space-y-1 rounded-lg border border-zinc-800 bg-zinc-950 p-2">
+              <div className="space-y-1 rounded-md border border-[#E2E7EE] bg-[#FAFBFD] p-2">
                 {mountedFiles.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between text-xs text-zinc-300">
-                    <span className="truncate font-mono">
+                  <div
+                    key={f.id}
+                    className="flex items-center justify-between gap-2 text-xs text-[#374151]"
+                  >
+                    <span className="truncate font-mono text-[11px]">
                       /workspace/inputs/{f.filename} ({(f.size_bytes / 1024).toFixed(1)} KB)
                     </span>
                     <button
                       type="button"
+                      aria-label={`移除 ${f.filename}`}
                       onClick={() => setMountedFiles((prev) => prev.filter((x) => x.id !== f.id))}
-                      className="text-zinc-500 hover:text-rose-400"
+                      className="rounded p-0.5 text-[#8892A2] transition hover:text-[#BE123C]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -185,16 +218,16 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
           </div>
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div className="rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-3 py-2 text-xs text-[#BE123C]">
               {error}
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 border-t border-[#EDF1F5] pt-4">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-zinc-700 px-3.5 py-2 text-xs text-zinc-300 hover:bg-zinc-800"
+              className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
             >
               取消
             </button>
@@ -202,7 +235,7 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
               type="button"
               disabled={createMut.isPending}
               onClick={() => createMut.mutate()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" />
               {createMut.isPending ? "创建中..." : "创建会话"}

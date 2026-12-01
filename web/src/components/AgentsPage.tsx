@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Plus, RefreshCw, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { AgentRecord, ModelTier } from "../api/types";
 
@@ -16,6 +16,9 @@ const ALL_BUILTIN_TOOLS = [
   "web_search",
   "web_fetch",
 ];
+
+const INPUT_CLS =
+  "w-full rounded-md border border-[#CBD4E1] bg-[#FFFFFF] px-3 py-2 text-xs text-[#141923] placeholder:text-[#94A3B8] transition focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/10 disabled:bg-[#F5F7F9] disabled:text-[#64748B]";
 
 export function AgentsPage() {
   const qc = useQueryClient();
@@ -42,6 +45,16 @@ export function AgentsPage() {
   const [mcpServersJson, setMcpServersJson] = useState("[]");
   const [maxTurns, setMaxTurns] = useState("");
   const [formErr, setFormErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setModalOpen(false);
+    };
+    if (modalOpen) {
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+  }, [modalOpen]);
 
   const agentsQ = useQuery({ queryKey: ["agents"], queryFn: () => api.listAgents() });
   const providersQ = useQuery({
@@ -146,127 +159,150 @@ export function AgentsPage() {
   const searchProviders = providersQ.data?.web_search.providers ?? [];
 
   return (
-    <div className="mx-auto w-full max-w-6xl flex-1 overflow-y-auto p-6">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold text-zinc-100">Agent 认知配置</h1>
-          <p className="mt-0.5 text-xs text-zinc-400">
-            管理不可变版本化的 Agent：模型分档、System Prompt、内置/联网工具挂载、高危审批策略、Custom Tools 与 MCP。
-          </p>
+    <div className="flex-1 overflow-y-auto bg-[#F5F7F9]">
+      <div className="mx-auto w-full max-w-6xl px-6 py-7">
+        <div className="mb-6 flex flex-wrap items-end justify-between gap-4 border-b border-[#DCE2EA] pb-5">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-[#141923]">Agent 认知配置</h1>
+            <p className="mt-1 text-xs leading-relaxed text-[#5C6676]">
+              管理版本化的决策内核：模型分档、System Prompt、内置与联网工具挂载、高危审批门禁、自定义回调工具及 MCP 服务。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              title="刷新列表"
+              onClick={() => void agentsQ.refetch()}
+              className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] p-2 text-[#5C6676] transition hover:bg-[#F8FAFC] hover:text-[#141923]"
+            >
+              <RefreshCw className={`h-4 w-4 ${agentsQ.isFetching ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-2 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF]"
+            >
+              <Plus className="h-4 w-4" />
+              新建 Agent
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void agentsQ.refetch()}
-            className="rounded-lg border border-zinc-800 p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-          >
-            <RefreshCw className={`h-4 w-4 ${agentsQ.isFetching ? "animate-spin" : ""}`} />
-          </button>
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-4 w-4" /> 新建 Agent
-          </button>
-        </div>
-      </div>
 
-      {agents.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 p-12 text-center text-sm text-zinc-500">
-          暂无 Agent 配置，点击右上角「新建 Agent」开始。
-        </div>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2">
-          {agents.map((agt) => {
-            const cur = agt.current;
-            const toolNames = (cur?.builtin_tools ?? []).map((t) =>
-              typeof t === "string" ? t : t.name,
-            );
-            return (
-              <div
-                key={agt.id}
-                className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 p-4"
-              >
-                <div>
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-center gap-2">
-                      <Bot className="h-4 w-4 text-indigo-400" />
-                      <div>
-                        <div className="text-sm font-semibold text-zinc-100">
-                          {agt.name}{" "}
-                          <span className="font-mono text-xs font-normal text-zinc-400">
-                            v{agt.latest_version}
-                          </span>
+        {agents.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[#CBD4E1] bg-[#FFFFFF] p-10 text-left">
+            <div className="text-sm font-medium text-[#141923]">暂无 Agent 配置</div>
+            <p className="mt-1 text-xs text-[#5C6676]">
+              新建一个 Agent 来组合模型档位、系统提示词与可执行工具集。
+            </p>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1E40AF]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新建第一个 Agent
+            </button>
+          </div>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2">
+            {agents.map((agt) => {
+              const cur = agt.current;
+              const toolNames = (cur?.builtin_tools ?? []).map((t) =>
+                typeof t === "string" ? t : t.name,
+              );
+              return (
+                <div
+                  key={agt.id}
+                  className="flex flex-col justify-between rounded-lg border border-[#DCE2EA] bg-[#FFFFFF] p-4 transition hover:border-[#C4CFDE]"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#E2E7EE] bg-[#F5F7F9] text-[#1D4ED8]">
+                          <Bot className="h-4 w-4" />
                         </div>
-                        <div className="font-mono text-[11px] text-zinc-500">{agt.id}</div>
+                        <div>
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-sm font-semibold text-[#141923]">{agt.name}</span>
+                            <span className="rounded bg-[#EEF2F6] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#475569]">
+                              v{agt.latest_version}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#8892A2]">{agt.id}</div>
+                        </div>
                       </div>
+                      <span className="rounded-md border border-[#BFDBFE] bg-[#EEF3FC] px-2 py-0.5 font-mono text-[11px] font-medium text-[#1D4ED8]">
+                        {cur?.model_ref ?? `tier:${cur?.model_tier ?? "pro"}`}
+                      </span>
                     </div>
-                    <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-300">
-                      {cur?.model_ref ?? `tier:${cur?.model_tier ?? "pro"}`}
-                    </span>
+
+                    {cur?.system_prompt && (
+                      <p className="mt-3 line-clamp-2 rounded-md border border-[#EDF1F5] bg-[#FAFBFD] px-3 py-2 text-xs leading-relaxed text-[#475569]">
+                        {cur.system_prompt}
+                      </p>
+                    )}
+
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {toolNames.map((t) => (
+                        <span
+                          key={t}
+                          className="rounded border border-[#E2E7EE] bg-[#F5F7F9] px-1.5 py-0.5 font-mono text-[11px] text-[#374151]"
+                        >
+                          {t}
+                        </span>
+                      ))}
+                      {(cur?.custom_tools.length ?? 0) > 0 && (
+                        <span className="rounded border border-[#BFDBFE] bg-[#EEF3FC] px-1.5 py-0.5 font-mono text-[11px] text-[#1D4ED8]">
+                          +{cur?.custom_tools.length} custom
+                        </span>
+                      )}
+                      {(cur?.mcp_servers.length ?? 0) > 0 && (
+                        <span className="rounded border border-[#BAE6FD] bg-[#F0F9FF] px-1.5 py-0.5 font-mono text-[11px] text-[#0369A1]">
+                          +{cur?.mcp_servers.length} MCP
+                        </span>
+                      )}
+                      {(cur?.permission_policy.require_confirmation_tools?.length ?? 0) > 0 && (
+                        <span className="rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 font-mono text-[11px] text-[#B45309]">
+                          审批: {cur?.permission_policy.require_confirmation_tools?.join(", ")}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {cur?.system_prompt && (
-                    <p className="mt-2.5 line-clamp-2 rounded-lg bg-zinc-950/70 p-2 text-xs text-zinc-400">
-                      {cur.system_prompt}
-                    </p>
-                  )}
-
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    {toolNames.map((t) => (
-                      <span
-                        key={t}
-                        className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-                      >
-                        {t}
-                      </span>
-                    ))}
-                    {(cur?.custom_tools.length ?? 0) > 0 && (
-                      <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
-                        +{cur?.custom_tools.length} custom
-                      </span>
-                    )}
-                    {(cur?.mcp_servers.length ?? 0) > 0 && (
-                      <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                        +{cur?.mcp_servers.length} MCP
-                      </span>
-                    )}
-                    {(cur?.permission_policy.require_confirmation_tools?.length ?? 0) > 0 && (
-                      <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                        审批: {cur?.permission_policy.require_confirmation_tools?.join(",")}
-                      </span>
-                    )}
+                  <div className="mt-4 flex justify-end border-t border-[#EDF1F5] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => openNewVersion(agt)}
+                      className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
+                    >
+                      发布新版本
+                    </button>
                   </div>
                 </div>
-
-                <div className="mt-4 flex justify-end border-t border-zinc-800 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => openNewVersion(agt)}
-                    className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
-                  >
-                    发布新版本
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Create / Version Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-zinc-100">
-                {editing ? `发布新版本 · ${editing.name}` : "新建 Agent"}
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setModalOpen(false);
+          }}
+        >
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+            <div className="flex items-center justify-between border-b border-[#E2E7EE] px-6 py-4">
+              <h2 className="text-sm font-semibold text-[#141923]">
+                {editing ? `发布新版本：${editing.name}` : "新建 Agent"}
               </h2>
               <button
                 type="button"
+                aria-label="关闭弹窗"
                 onClick={() => setModalOpen(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+                className="rounded-md p-1 text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -277,11 +313,11 @@ export function AgentsPage() {
                 e.preventDefault();
                 saveMut.mutate();
               }}
-              className="space-y-4 text-xs"
+              className="space-y-4 p-6 text-xs"
             >
               <div className="grid gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block text-zinc-300">Agent 名称</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">Agent 名称</label>
                   <input
                     type="text"
                     value={name}
@@ -289,45 +325,51 @@ export function AgentsPage() {
                     required
                     onChange={(e) => setName(e.target.value)}
                     placeholder="coding-assistant"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100 disabled:opacity-60"
+                    className={INPUT_CLS}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">思考档位 (model_tier)</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    思考档位（model_tier）
+                  </label>
                   <select
                     value={modelTier}
                     onChange={(e) => setModelTier(e.target.value as ModelTier)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+                    className={INPUT_CLS}
                   >
-                    <option value="lite">lite（低思考）</option>
-                    <option value="pro">pro（默认中等）</option>
-                    <option value="max">max（深度推理）</option>
+                    <option value="lite">lite 极速思考</option>
+                    <option value="pro">pro 标准推理</option>
+                    <option value="max">max 深度推理</option>
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">指定模型（可选 provider/id）</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    指定模型（可选 provider/id）
+                  </label>
                   <input
                     type="text"
                     value={modelRef}
                     onChange={(e) => setModelRef(e.target.value)}
-                    placeholder="留空走默认 DeepSeek-V4.1-Flash"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    placeholder="留空走默认模型"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1 block text-zinc-300">System Prompt</label>
+                <label className="mb-1.5 block font-medium text-[#374151]">System Prompt</label>
                 <textarea
                   rows={3}
                   value={systemPrompt}
                   onChange={(e) => setSystemPrompt(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2.5 text-zinc-100"
+                  className={INPUT_CLS}
                 />
               </div>
 
               <div>
-                <label className="mb-1.5 block text-zinc-300">挂载内置工具 (builtin_tools)</label>
+                <label className="mb-1.5 block font-medium text-[#374151]">
+                  挂载内置工具（builtin_tools）
+                </label>
                 <div className="flex flex-wrap gap-2">
                   {ALL_BUILTIN_TOOLS.map((t) => {
                     const checked = selectedTools.includes(t);
@@ -336,10 +378,10 @@ export function AgentsPage() {
                         key={t}
                         type="button"
                         onClick={() => toggleTool(t)}
-                        className={`rounded-md border px-2.5 py-1 font-mono text-[11px] transition ${
+                        className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition ${
                           checked
-                            ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
-                            : "border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                            ? "border-[#1D4ED8] bg-[#EEF3FC] text-[#1D4ED8]"
+                            : "border-[#D4DCE6] bg-[#FFFFFF] text-[#5C6676] hover:bg-[#F5F7F9] hover:text-[#141923]"
                         }`}
                       >
                         {t}
@@ -348,17 +390,17 @@ export function AgentsPage() {
                   })}
                 </div>
                 {selectedTools.includes("web_search") && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <span className="text-zinc-400">web_search Provider：</span>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-[#E2E7EE] bg-[#F8FAFC] px-3 py-2">
+                    <span className="text-[#475569]">web_search 搜索引擎：</span>
                     {searchProviders.length === 0 ? (
-                      <span className="text-amber-400">
+                      <span className="text-[#B45309]">
                         底座 config.json 尚未配置搜索 Provider（保存将返回 400）
                       </span>
                     ) : (
                       <select
                         value={webSearchProvider}
                         onChange={(e) => setWebSearchProvider(e.target.value)}
-                        className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
+                        className="rounded-md border border-[#CBD4E1] bg-[#FFFFFF] px-2 py-1 text-xs text-[#141923]"
                       >
                         {searchProviders.map((p) => (
                           <option key={p.name} value={p.name}>
@@ -373,71 +415,77 @@ export function AgentsPage() {
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-zinc-300">
-                    需人工审批的高危工具（逗号分隔，如 bash, write）
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    需人工审批的工具（逗号分隔，如 bash, write）
                   </label>
                   <input
                     type="text"
                     value={confirmToolsText}
                     onChange={(e) => setConfirmToolsText(e.target.value)}
                     placeholder="bash"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">单轮最大工具轮次 (max_turns)</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    单轮最大工具轮次（max_turns）
+                  </label>
                   <input
                     type="number"
                     min={1}
                     value={maxTurns}
                     onChange={(e) => setMaxTurns(e.target.value)}
                     placeholder="不限"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-zinc-300">Custom Tools（回调工具 JSON 数组）</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    Custom Tools（回调工具 JSON 数组）
+                  </label>
                   <textarea
                     rows={4}
                     value={customToolsJson}
                     onChange={(e) => setCustomToolsJson(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100"
+                    className={`${INPUT_CLS} font-mono text-[11px]`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">MCP Servers（remote/stdio JSON 数组）</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    MCP Servers（remote/stdio JSON 数组）
+                  </label>
                   <textarea
                     rows={4}
                     value={mcpServersJson}
                     onChange={(e) => setMcpServersJson(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100"
+                    className={`${INPUT_CLS} font-mono text-[11px]`}
                   />
                 </div>
               </div>
 
               {formErr && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-300">
+                <div className="rounded-md border border-[#FECDD3] bg-[#FFF1F2] p-2.5 text-[#BE123C]">
                   {formErr}
                 </div>
               )}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[#EDF1F5] pt-4">
                 <button
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  className="rounded-lg border border-zinc-700 px-3.5 py-2 text-zinc-300 hover:bg-zinc-800"
+                  className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3.5 py-2 font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={saveMut.isPending}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  className="rounded-md bg-[#1D4ED8] px-4 py-2 font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
                 >
-                  {saveMut.isPending ? "保存中..." : "保存"}
+                  {saveMut.isPending ? "保存中..." : "保存配置"}
                 </button>
               </div>
             </form>

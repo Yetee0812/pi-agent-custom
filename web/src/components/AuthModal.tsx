@@ -1,5 +1,5 @@
 import { KeyRound, ShieldCheck, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, getApiBase, getApiKey, setApiBase, setApiKey } from "../api/client";
 
 interface AuthModalProps {
@@ -8,11 +8,24 @@ interface AuthModalProps {
   onAuthenticated: () => void;
 }
 
+const INPUT_CLS =
+  "w-full rounded-md border border-[#CBD4E1] bg-[#FFFFFF] px-3 py-2 font-mono text-xs text-[#141923] placeholder:text-[#94A3B8] transition focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/10";
+
 export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [keyInput, setKeyInput] = useState(() => getApiKey());
   const [baseInput, setBaseInput] = useState(() => getApiBase());
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && getApiKey()) onClose();
+    };
+    if (open) {
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -34,32 +47,39 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && getApiKey()) onClose();
+      }}
+    >
+      <div className="w-full max-w-md overflow-hidden rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+        <div className="flex items-center justify-between border-b border-[#E2E7EE] px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md border border-[#BFDBFE] bg-[#EEF3FC] text-[#1D4ED8]">
               <KeyRound className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">连接 Agent Harness 底座</h2>
-              <p className="text-xs text-zinc-400">输入 Bearer API Key 以验证连接</p>
+              <h2 className="text-sm font-semibold text-[#141923]">连接 Agent Harness 服务</h2>
+              <p className="text-xs text-[#5C6676]">输入 Bearer API Key 以验证工作台连接</p>
             </div>
           </div>
           {getApiKey() && (
             <button
+              type="button"
+              aria-label="关闭弹窗"
               onClick={onClose}
-              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              className="rounded-md p-1 text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
             >
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
 
-        <form onSubmit={handleSave} className="space-y-4">
+        <form onSubmit={handleSave} className="space-y-4 p-6">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              Harness API Key <span className="text-rose-400">*</span>
+            <label className="mb-1.5 block text-xs font-medium text-[#374151]">
+              Harness API Key <span className="text-[#BE123C]">*</span>
             </label>
             <input
               type="password"
@@ -67,38 +87,45 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
               onChange={(e) => setKeyInput(e.target.value)}
               placeholder="hk_..."
               required
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+              className={INPUT_CLS}
             />
-            <p className="mt-1.5 text-[11px] text-zinc-500">
-              可在宿主机 <code className="rounded bg-zinc-800 px-1 text-zinc-300">./data/config.json</code> 的{" "}
-              <code className="rounded bg-zinc-800 px-1 text-zinc-300">server.api_key</code> 字段查看。
+            <p className="mt-1.5 text-[11px] leading-relaxed text-[#64748B]">
+              可在宿主机{" "}
+              <code className="rounded border border-[#E2E7EE] bg-[#F5F7F9] px-1 py-0.5 text-[#141923]">
+                ./data/config.json
+              </code>{" "}
+              的{" "}
+              <code className="rounded border border-[#E2E7EE] bg-[#F5F7F9] px-1 py-0.5 text-[#141923]">
+                server.api_key
+              </code>{" "}
+              字段查看。
             </p>
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              后端地址（留空默认同源反代）
+            <label className="mb-1.5 block text-xs font-medium text-[#374151]">
+              后端地址（留空默认走同源反代）
             </label>
             <input
               type="text"
               value={baseInput}
               onChange={(e) => setBaseInput(e.target.value)}
-              placeholder="留空走 Nginx/Vite 反代，或填 http://127.0.0.1:8787"
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+              placeholder="例如 http://127.0.0.1:8787"
+              className={INPUT_CLS}
             />
           </div>
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div className="rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-3 py-2 text-xs text-[#BE123C]">
               {error}
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 border-t border-[#EDF1F5] pt-4">
             <button
               type="submit"
               disabled={testing || !keyInput.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
             >
               <ShieldCheck className="h-3.5 w-3.5" />
               {testing ? "验证中..." : "验证并保存"}

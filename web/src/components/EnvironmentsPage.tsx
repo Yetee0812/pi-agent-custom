@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, Box, FileText, Hammer, Plus, RefreshCw, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { EnvironmentRecord } from "../api/types";
 import { BuildStatusBadge } from "./StatusBadge";
@@ -25,6 +25,9 @@ function parseEnvLines(text: string): Record<string, string> {
   return out;
 }
 
+const INPUT_CLS =
+  "w-full rounded-md border border-[#CBD4E1] bg-[#FFFFFF] px-3 py-2 text-xs text-[#141923] placeholder:text-[#94A3B8] transition focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/10 disabled:bg-[#F5F7F9] disabled:text-[#64748B]";
+
 export function EnvironmentsPage() {
   const qc = useQueryClient();
   const [modalOpen, setModalOpen] = useState(false);
@@ -46,6 +49,19 @@ export function EnvironmentsPage() {
   const [pidsLimit, setPidsLimit] = useState("256");
   const [diskQuotaMb, setDiskQuotaMb] = useState("4096");
   const [formErr, setFormErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setModalOpen(false);
+        setLogsModal(null);
+      }
+    };
+    if (modalOpen || logsModal) {
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+  }, [modalOpen, logsModal]);
 
   const envsQ = useQuery({
     queryKey: ["environments"],
@@ -151,151 +167,193 @@ export function EnvironmentsPage() {
   const items = envsQ.data?.items ?? [];
 
   return (
-    <div className="mx-auto w-full max-w-6xl flex-1 overflow-y-auto p-6">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold text-zinc-100">Environment 沙箱模板</h1>
-          <p className="mt-0.5 text-xs text-zinc-400">
-            声明基础镜像、预装依赖、初始化脚本与资源/网络配额；内容寻址缓存复用，修改即发布不可变新版本。
-          </p>
+    <div className="flex-1 overflow-y-auto bg-[#F5F7F9]">
+      <div className="mx-auto w-full max-w-6xl px-6 py-7">
+        <div className="mb-6 flex flex-wrap items-end justify-between gap-4 border-b border-[#DCE2EA] pb-5">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-[#141923]">沙箱环境模板</h1>
+            <p className="mt-1 text-xs leading-relaxed text-[#5C6676]">
+              声明基础镜像、预装依赖、初始化脚本与资源网络配额。相同配置按内容哈希复用镜像缓存，每次修改生成新的不可变版本。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              title="刷新列表"
+              onClick={() => void envsQ.refetch()}
+              className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] p-2 text-[#5C6676] transition hover:bg-[#F8FAFC] hover:text-[#141923]"
+            >
+              <RefreshCw className={`h-4 w-4 ${envsQ.isFetching ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-2 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF]"
+            >
+              <Plus className="h-4 w-4" />
+              新建模板
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void envsQ.refetch()}
-            className="rounded-lg border border-zinc-800 p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-          >
-            <RefreshCw className={`h-4 w-4 ${envsQ.isFetching ? "animate-spin" : ""}`} />
-          </button>
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-4 w-4" /> 新建模板
-          </button>
-        </div>
-      </div>
 
-      {items.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 p-12 text-center text-sm text-zinc-500">
-          暂无沙箱模板，点击右上角「新建模板」创建你的第一个 Environment。
-        </div>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2">
-          {items.map((env) => {
-            const cur = env.current;
-            return (
-              <div
-                key={env.id}
-                className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 p-4"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Box className="h-4 w-4 text-sky-400" />
-                      <div>
-                        <div className="text-sm font-semibold text-zinc-100">
-                          {env.name}{" "}
-                          <span className="font-mono text-xs font-normal text-zinc-400">
-                            v{env.latest_version}
-                          </span>
+        {items.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[#CBD4E1] bg-[#FFFFFF] p-10 text-left">
+            <div className="text-sm font-medium text-[#141923]">暂无沙箱模板</div>
+            <p className="mt-1 text-xs text-[#5C6676]">
+              创建一个基础镜像模板来定义 Agent 执行命令时的容器环境，也可以在新建会话时由系统自动初始化默认模板。
+            </p>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1E40AF]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新建第一个模板
+            </button>
+          </div>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2">
+            {items.map((env) => {
+              const cur = env.current;
+              const pkgTags = [
+                cur?.packages.apt?.length ? `apt ${cur.packages.apt.length}` : null,
+                cur?.packages.pip?.length ? `pip ${cur.packages.pip.length}` : null,
+                cur?.packages.npm?.length ? `npm ${cur.packages.npm.length}` : null,
+              ].filter(Boolean) as string[];
+
+              return (
+                <div
+                  key={env.id}
+                  className="flex flex-col justify-between rounded-lg border border-[#DCE2EA] bg-[#FFFFFF] p-4 transition hover:border-[#C4CFDE]"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#E2E7EE] bg-[#F5F7F9] text-[#0369A1]">
+                          <Box className="h-4 w-4" />
                         </div>
-                        <div className="font-mono text-[11px] text-zinc-500">{env.id}</div>
+                        <div>
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-sm font-semibold text-[#141923]">{env.name}</span>
+                            <span className="rounded bg-[#EEF2F6] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#475569]">
+                              v{env.latest_version}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#8892A2]">{env.id}</div>
+                        </div>
                       </div>
+                      {cur && <BuildStatusBadge status={cur.build_status} />}
                     </div>
-                    {cur && <BuildStatusBadge status={cur.build_status} />}
+
+                    {cur && (
+                      <dl className="mt-4 divide-y divide-[#EDF1F5] rounded-md border border-[#EDF1F5] bg-[#FAFBFD] px-3 text-xs">
+                        <div className="flex items-center justify-between gap-3 py-2">
+                          <dt className="text-[#64748B]">基础镜像</dt>
+                          <dd className="truncate font-mono font-medium text-[#141923]">
+                            {cur.base_image}
+                          </dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 py-2">
+                          <dt className="text-[#64748B]">镜像哈希</dt>
+                          <dd className="font-mono text-[#475569]">{cur.image_hash.slice(0, 16)}</dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 py-2">
+                          <dt className="text-[#64748B]">网络策略</dt>
+                          <dd
+                            className={`font-mono font-medium ${
+                              cur.networking.mode === "none" ? "text-[#0F766E]" : "text-[#B45309]"
+                            }`}
+                          >
+                            {cur.networking.mode === "none"
+                              ? "none（完全断网）"
+                              : cur.networking.mode}
+                          </dd>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 py-2">
+                          <dt className="text-[#64748B]">资源配额</dt>
+                          <dd className="font-mono text-[#374151] tabular-nums">
+                            {cur.spec.cpus} CPU / {cur.spec.memory_mb} MB / {cur.spec.pids_limit}{" "}
+                            PIDs
+                          </dd>
+                        </div>
+                      </dl>
+                    )}
+
+                    {pkgTags.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {pkgTags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded border border-[#E2E7EE] bg-[#F5F7F9] px-2 py-0.5 font-mono text-[11px] text-[#475569]"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
-                  {cur && (
-                    <div className="mt-3 space-y-1.5 text-xs text-zinc-400">
-                      <div className="flex justify-between">
-                        <span>Base Image</span>
-                        <span className="font-mono text-zinc-200">{cur.base_image}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Image Hash</span>
-                        <span className="font-mono text-zinc-300">{cur.image_hash.slice(0, 16)}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Networking</span>
-                        <span
-                          className={`font-mono ${
-                            cur.networking.mode === "none" ? "text-emerald-400" : "text-amber-300"
-                          }`}
-                        >
-                          {cur.networking.mode}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Spec</span>
-                        <span className="font-mono text-zinc-300">
-                          {cur.spec.cpus} CPU · {cur.spec.memory_mb}MB · {cur.spec.pids_limit} PIDs
-                        </span>
-                      </div>
-                      {(cur.packages.apt?.length || cur.packages.pip?.length || cur.packages.npm?.length) ? (
-                        <div className="pt-1 font-mono text-[11px] text-zinc-400">
-                          {cur.packages.apt?.length ? `apt(${cur.packages.apt.length}) ` : ""}
-                          {cur.packages.pip?.length ? `pip(${cur.packages.pip.length}) ` : ""}
-                          {cur.packages.npm?.length ? `npm(${cur.packages.npm.length})` : ""}
-                        </div>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
-
-                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-zinc-800 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => openNewVersion(env)}
-                    className="rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
-                  >
-                    发布新版本
-                  </button>
-                  <button
-                    type="button"
-                    disabled={buildMut.isPending}
-                    onClick={() => buildMut.mutate(env.id)}
-                    className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-300 hover:bg-sky-500/20"
-                  >
-                    <Hammer className="h-3 w-3" /> 预构建镜像
-                  </button>
-                  {cur?.last_build_id && (
+                  <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#EDF1F5] pt-3">
                     <button
                       type="button"
-                      onClick={() => setLogsModal({ envId: env.id, buildId: cur.last_build_id! })}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+                      onClick={() => openNewVersion(env)}
+                      className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
                     >
-                      <FileText className="h-3 w-3" /> 构建日志
+                      发布新版本
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => archiveMut.mutate(env.id)}
-                    className="ml-auto rounded-md p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
-                    title="归档模板"
-                  >
-                    <Archive className="h-3.5 w-3.5" />
-                  </button>
+                    <button
+                      type="button"
+                      disabled={buildMut.isPending}
+                      onClick={() => buildMut.mutate(env.id)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#BAE6FD] bg-[#F0F9FF] px-2.5 py-1 text-xs font-medium text-[#0369A1] transition hover:bg-[#E0F2FE] disabled:opacity-50"
+                    >
+                      <Hammer className="h-3 w-3" />
+                      预构建镜像
+                    </button>
+                    {cur?.last_build_id && (
+                      <button
+                        type="button"
+                        onClick={() => setLogsModal({ envId: env.id, buildId: cur.last_build_id! })}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
+                      >
+                        <FileText className="h-3 w-3" />
+                        构建日志
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => archiveMut.mutate(env.id)}
+                      className="ml-auto rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
+                      title="归档模板"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Create / New Version Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-zinc-100">
-                {editingEnv ? `发布新版本 · ${editingEnv.name}` : "新建 Environment 沙箱模板"}
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setModalOpen(false);
+          }}
+        >
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+            <div className="flex items-center justify-between border-b border-[#E2E7EE] px-6 py-4">
+              <h2 className="text-sm font-semibold text-[#141923]">
+                {editingEnv ? `发布新版本：${editingEnv.name}` : "新建沙箱环境模板"}
               </h2>
               <button
                 type="button"
+                aria-label="关闭弹窗"
                 onClick={() => setModalOpen(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+                className="rounded-md p-1 text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -306,11 +364,11 @@ export function EnvironmentsPage() {
                 e.preventDefault();
                 saveMut.mutate();
               }}
-              className="space-y-4 text-xs"
+              className="space-y-4 p-6 text-xs"
             >
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-zinc-300">模板名称</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">模板名称</label>
                   <input
                     type="text"
                     value={name}
@@ -318,78 +376,83 @@ export function EnvironmentsPage() {
                     required
                     onChange={(e) => setName(e.target.value)}
                     placeholder="python-ds"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100 disabled:opacity-60"
+                    className={INPUT_CLS}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">基础镜像 (base_image)</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    基础镜像（base_image）
+                  </label>
                   <input
                     type="text"
                     value={baseImage}
                     required
                     onChange={(e) => setBaseImage(e.target.value)}
                     placeholder="python:3.12-slim"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
 
               <div className="grid gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block text-zinc-300">apt 包（每行或逗号分隔）</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">
+                    apt 依赖（每行或逗号分隔）
+                  </label>
                   <textarea
                     rows={3}
                     value={aptPkgs}
                     onChange={(e) => setAptPkgs(e.target.value)}
-                    placeholder="git&#10;curl"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-zinc-100"
+                    placeholder={"git\ncurl"}
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">pip 包</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">pip 依赖</label>
                   <textarea
                     rows={3}
                     value={pipPkgs}
                     onChange={(e) => setPipPkgs(e.target.value)}
                     placeholder="pandas==2.2.0"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">npm 全局包</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">npm 全局包</label>
                   <textarea
                     rows={3}
                     value={npmPkgs}
                     onChange={(e) => setNpmPkgs(e.target.value)}
                     placeholder="tsx"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
 
               <div>
-                <div className="mb-1 flex items-center justify-between">
-                  <label className="text-zinc-300">初始化脚本 (init_script)</label>
-                  <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-medium text-[#374151]">初始化脚本（init_script）</label>
+                  <label className="flex items-center gap-1.5 text-[11px] text-[#5C6676]">
                     <input
                       type="checkbox"
                       checked={excludeInit}
                       onChange={(e) => setExcludeInit(e.target.checked)}
+                      className="rounded border-[#CBD5E1] accent-[#1D4ED8]"
                     />
-                    不打入镜像（容器每次启动动态执行）
+                    不打入镜像（每次容器启动时动态执行）
                   </label>
                 </div>
                 <textarea
                   rows={3}
                   value={initScript}
                   onChange={(e) => setInitScript(e.target.value)}
-                  placeholder="#!/bin/sh&#10;echo 'ready'"
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-zinc-100"
+                  placeholder={"#!/bin/sh\necho 'ready'"}
+                  className={`${INPUT_CLS} font-mono`}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-zinc-300">
+                <label className="mb-1.5 block font-medium text-[#374151]">
                   运行时环境变量（KEY=VALUE，每行一条，不打入镜像）
                 </label>
                 <textarea
@@ -397,17 +460,17 @@ export function EnvironmentsPage() {
                   value={envText}
                   onChange={(e) => setEnvText(e.target.value)}
                   placeholder="PYTHONUNBUFFERED=1"
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 font-mono text-zinc-100"
+                  className={`${INPUT_CLS} font-mono`}
                 />
               </div>
 
               <div className="grid gap-3 sm:grid-cols-5">
                 <div>
-                  <label className="mb-1 block text-zinc-300">网络模式</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">网络模式</label>
                   <select
                     value={netMode}
                     onChange={(e) => setNetMode(e.target.value as typeof netMode)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 text-zinc-100"
+                    className={INPUT_CLS}
                   >
                     <option value="none">none（断网）</option>
                     <option value="unrestricted">unrestricted</option>
@@ -415,64 +478,64 @@ export function EnvironmentsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">CPUs</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">CPUs</label>
                   <input
                     type="number"
                     step="0.5"
                     value={cpus}
                     onChange={(e) => setCpus(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">Memory (MB)</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">内存 (MB)</label>
                   <input
                     type="number"
                     value={memoryMb}
                     onChange={(e) => setMemoryMb(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">PIDs Limit</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">进程上限</label>
                   <input
                     type="number"
                     value={pidsLimit}
                     onChange={(e) => setPidsLimit(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-zinc-300">Disk Quota (MB)</label>
+                  <label className="mb-1.5 block font-medium text-[#374151]">磁盘配额 (MB)</label>
                   <input
                     type="number"
                     value={diskQuotaMb}
                     onChange={(e) => setDiskQuotaMb(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 font-mono text-zinc-100"
+                    className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
 
               {formErr && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-300">
+                <div className="rounded-md border border-[#FECDD3] bg-[#FFF1F2] p-2.5 text-[#BE123C]">
                   {formErr}
                 </div>
               )}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[#EDF1F5] pt-4">
                 <button
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  className="rounded-lg border border-zinc-700 px-3.5 py-2 text-zinc-300 hover:bg-zinc-800"
+                  className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3.5 py-2 font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={saveMut.isPending}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  className="rounded-md bg-[#1D4ED8] px-4 py-2 font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
                 >
-                  {saveMut.isPending ? "保存中..." : "保存"}
+                  {saveMut.isPending ? "保存中..." : "保存模板"}
                 </button>
               </div>
             </form>
@@ -482,24 +545,30 @@ export function EnvironmentsPage() {
 
       {/* Build Logs Modal */}
       {logsModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-xs font-semibold text-zinc-200">
-                  Build {logsModal.buildId}
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLogsModal(null);
+          }}
+        >
+          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+            <div className="flex items-center justify-between border-b border-[#E2E7EE] px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <span className="font-mono text-xs font-semibold text-[#141923]">
+                  构建日志 {logsModal.buildId}
                 </span>
                 {logsQ.data && <BuildStatusBadge status={logsQ.data.status} />}
               </div>
               <button
                 type="button"
+                aria-label="关闭日志"
                 onClick={() => setLogsModal(null)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800"
+                className="rounded-md p-1 text-[#64748B] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <pre className="min-h-[300px] flex-1 overflow-auto p-4 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-zinc-300">
+            <pre className="min-h-[320px] flex-1 overflow-auto bg-[#F1F4F7] p-4 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[#1E293B]">
               {logsQ.data?.logs || (logsQ.isLoading ? "加载构建日志中..." : "（暂无日志输出）")}
             </pre>
           </div>
