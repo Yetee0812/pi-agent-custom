@@ -10,7 +10,7 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { afterAll, describe, expect, it } from "vitest";
-import { loadOrCreateConfig } from "../../src/config/loader.js";
+import { loadOrCreateConfig, resolveDefaultRepoPath } from "../../src/config/loader.js";
 import { HarnessRuntimeService } from "../../src/runtime/service.js";
 import { DockerClient } from "../../src/sandbox/docker.js";
 import { LazyDockerExecutionEnv } from "../../src/sandbox/execution-env.js";
@@ -84,7 +84,7 @@ describe("Docker Sandbox E2E (Real Docker + Compiled Go tool-server)", () => {
           default_pids_limit: 128,
           default_disk_quota_mb: 1024,
           instance_id: INSTANCE_ID,
-          tool_server_dir: path.resolve("./bin"),
+          tool_server_dir: resolveDefaultRepoPath("bin"),
         },
       },
     });

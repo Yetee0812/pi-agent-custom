@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { resolveDefaultRepoPath } from "../config/loader.js";
 
 /**
  * Minimal developer CLI for verifying the Headless Agent Runtime API & SSE stream.
@@ -18,7 +19,10 @@ async function main() {
   const baseUrl = getArg("--url") ?? process.env.HARNESS_URL ?? "http://127.0.0.1:8787";
   let apiKey = getArg("--api-key") ?? process.env.HARNESS_API_KEY;
   if (!apiKey) {
-    const cfgPath = path.resolve(process.env.HARNESS_DATA_DIR ?? "./data", "config.json");
+    const cfgPath = path.resolve(
+      process.env.HARNESS_DATA_DIR ?? resolveDefaultRepoPath("data"),
+      "config.json",
+    );
     if (fs.existsSync(cfgPath)) {
       const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { server?: { api_key?: string } };
       apiKey = cfg.server?.api_key;

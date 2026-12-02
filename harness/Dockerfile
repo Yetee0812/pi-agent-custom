@@ -10,9 +10,9 @@ RUN mkdir -p /out \
 # Stage 2: Install Node dependencies & compile TypeScript
 FROM node:24-alpine AS ts-builder
 WORKDIR /app
-COPY package.json package-lock.json tsconfig.json ./
+COPY harness/package.json harness/package-lock.json harness/tsconfig.json ./
 RUN npm ci
-COPY src ./src
+COPY harness/src ./src
 RUN npm run build && npm prune --omit=dev
 
 # Stage 3: Minimal production runtime with Docker CLI (DooD) + BuildKit

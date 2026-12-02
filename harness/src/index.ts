@@ -1,4 +1,4 @@
-export { loadOrCreateConfig, type LoadedConfig } from "./config/loader.js";
+export { loadOrCreateConfig, resolveDefaultRepoPath, type LoadedConfig } from "./config/loader.js";
 export { HarnessConfigSchema, type HarnessConfig } from "./config/schema.js";
 export { ModelTierRouter } from "./models/router.js";
 export { DockerClient } from "./sandbox/docker.js";

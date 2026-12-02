@@ -12,12 +12,34 @@ export interface LoadedConfig {
   generatedApiKey: boolean;
 }
 
+/**
+ * Resolve default workspace-level directories (`data`, `bin`) consistently whether
+ * invoked from the monorepo root, from `harness/`, or inside Docker (`/app`).
+ */
+export function resolveDefaultRepoPath(dirName: "data" | "bin"): string {
+  const cwd = process.cwd();
+  const local = path.resolve(cwd, dirName);
+  if (fs.existsSync(local)) return local;
+  if (path.basename(cwd) === "harness") {
+    const parent = path.resolve(cwd, "..");
+    if (
+      fs.existsSync(path.join(parent, dirName)) ||
+      fs.existsSync(path.join(parent, "docker-compose.yml"))
+    ) {
+      return path.join(parent, dirName);
+    }
+  }
+  return local;
+}
+
 export function loadOrCreateConfig(options?: {
   dataDir?: string;
   configPath?: string;
   overrides?: Partial<HarnessConfig>;
 }): LoadedConfig {
-  const dataDir = path.resolve(options?.dataDir ?? process.env.HARNESS_DATA_DIR ?? "./data");
+  const dataDir = path.resolve(
+    options?.dataDir ?? process.env.HARNESS_DATA_DIR ?? resolveDefaultRepoPath("data"),
+  );
   const configPath = path.resolve(options?.configPath ?? path.join(dataDir, "config.json"));
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(path.join(dataDir, "workspaces"), { recursive: true });
@@ -69,6 +91,10 @@ export function loadOrCreateConfig(options?: {
     } catch {
       // Ignore chmod errors on non-POSIX filesystems
     }
+  }
+
+  if (!process.env.HARNESS_TOOL_SERVER_DIR && parsed.sandbox.tool_server_dir === "./bin") {
+    parsed.sandbox.tool_server_dir = resolveDefaultRepoPath("bin");
   }
 
   const vaultKey = crypto

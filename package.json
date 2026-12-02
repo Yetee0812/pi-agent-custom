@@ -1,33 +1,28 @@
 {
-  "name": "local-agent-harness",
+  "name": "pi-agent-custom",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
-  "engines": {
-    "node": ">=22.19.0"
-  },
+  "description": "Multi-service personal agent workspace (harness, web, memory-service, tool-server)",
   "scripts": {
-    "dev": "tsx src/cli/server.ts",
-    "start": "node dist/cli/server.js",
-    "build": "tsc -p tsconfig.json",
+    "install:all": "npm --prefix harness install && npm --prefix web install",
+    "dev": "npm --prefix harness run dev",
+    "dev:harness": "npm --prefix harness run dev",
+    "dev:web": "npm --prefix web run dev",
+    "dev:memory": "uv run --project memory-service uvicorn app.main:app --app-dir memory-service --host 127.0.0.1 --port 8100 --reload",
+    "start": "npm --prefix harness run start",
+    "cli": "npm --prefix harness run cli",
+    "build": "npm --prefix harness run build",
+    "build:harness": "npm --prefix harness run build",
+    "build:web": "npm --prefix web run build",
     "build:tool-server": "bash scripts/build-tool-server.sh",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "cli": "tsx src/cli/client.ts"
-  },
-  "dependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
-    "@earendil-works/pi-schema": "1.7.0",
-    "@hono/node-server": "^1.14.1",
-    "hono": "^4.7.10",
-    "zod": "^3.24.4"
-  },
-  "devDependencies": {
-    "@types/node": "^22.15.0",
-    "tsx": "^4.19.4",
-    "typescript": "^5.8.3",
-    "vitest": "^3.1.4"
+    "build:all": "npm run build:tool-server && npm run build:harness && npm run build:web",
+    "typecheck": "npm --prefix harness run typecheck",
+    "typecheck:harness": "npm --prefix harness run typecheck",
+    "typecheck:web": "npm --prefix web run typecheck",
+    "typecheck:all": "npm run typecheck:harness && npm run typecheck:web",
+    "test": "npm --prefix harness run test",
+    "test:harness": "npm --prefix harness run test",
+    "test:watch": "npm --prefix harness run test:watch",
+    "test:memory": "uv run --project memory-service pytest memory-service/tests"
   }
 }
