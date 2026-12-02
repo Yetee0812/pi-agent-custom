@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, FolderOpen, PanelLeft, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Archive, FolderOpen, Layers, Loader2, PanelLeft, Plus, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { connectSessionSSE } from "../api/sse";
 import type { ModelTier, SandboxStatus } from "../api/types";
@@ -9,6 +9,12 @@ import { AssistantThread, type PendingAttachment } from "./AssistantThread";
 import { CreateSessionModal } from "./CreateSessionModal";
 import { ConnectionBadge, SandboxStatusBadge, SessionStatusBadge } from "./StatusBadge";
 import { WorkspacePanel } from "./WorkspacePanel";
+
+function formatTokenCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+  return String(n);
+}
 
 const SANDBOX_SHORT_LABEL: Record<SandboxStatus, string> = {
   cold: "容器未启动",
@@ -29,6 +35,7 @@ export function ChatWorkbench() {
     streams,
     initSessionStream,
     setConnectionStatus,
+    syncSessionContext,
     applySSEFrame,
     clearSessionStream,
     setAuthModalOpen,
@@ -40,6 +47,10 @@ export function ChatWorkbench() {
   const [selectedTier, setSelectedTier] = useState<ModelTier | "">("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [workspaceTick, setWorkspaceTick] = useState(0);
+  const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
+  const [compactInstructions, setCompactInstructions] = useState("");
+  const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const compactPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const sessionsQ = useQuery({
     queryKey: ["sessions"],
@@ -50,6 +61,36 @@ export function ChatWorkbench() {
   const sessions = sessionsQ.data?.items ?? [];
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const activeStream = activeSessionId ? streams[activeSessionId] : undefined;
+
+  const contextQ = useQuery({
+    queryKey: ["session-context", activeSessionId],
+    queryFn: () => api.getSessionContext(activeSessionId!),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 15_000,
+  });
+
+  useEffect(() => {
+    if (activeSessionId && contextQ.data) {
+      syncSessionContext(activeSessionId, contextQ.data.todos, contextQ.data.context.compacting);
+    }
+  }, [activeSessionId, contextQ.data, syncSessionContext]);
+
+  useEffect(() => {
+    setCompactPopoverOpen(false);
+    setCompactInstructions("");
+    setCompactNotice(null);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!compactPopoverOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (compactPopoverRef.current && !compactPopoverRef.current.contains(e.target as Node)) {
+        setCompactPopoverOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [compactPopoverOpen]);
 
   useEffect(() => {
     if (!activeSessionId && sessions.length > 0) {
@@ -71,6 +112,15 @@ export function ChatWorkbench() {
         if (frame.event === "agent.tool_result" || frame.event === "session.status_idle") {
           setWorkspaceTick((t) => t + 1);
           void qc.invalidateQueries({ queryKey: ["sessions"] });
+          void qc.invalidateQueries({ queryKey: ["session-context", activeSessionId] });
+        } else if (
+          frame.event === "agent.message" ||
+          frame.event === "session.compacted" ||
+          frame.event === "session.compaction_failed" ||
+          frame.event === "session.todos_updated" ||
+          frame.event === "session.compaction_status"
+        ) {
+          void qc.invalidateQueries({ queryKey: ["session-context", activeSessionId] });
         }
       },
       onStatusChange: (status) => setConnectionStatus(activeSessionId, status),
@@ -80,6 +130,23 @@ export function ChatWorkbench() {
     return () => disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId]);
+
+  const compactMut = useMutation({
+    mutationFn: ({ id, instructions }: { id: string; instructions?: string }) =>
+      api.compactSession(id, {
+        ...(instructions?.trim() ? { instructions: instructions.trim() } : {}),
+        request_id: `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      }),
+    onSuccess: () => {
+      setCompactPopoverOpen(false);
+      setCompactInstructions("");
+      setCompactNotice("已提交压缩任务");
+      setTimeout(() => setCompactNotice(null), 3000);
+      if (activeSessionId) {
+        void qc.invalidateQueries({ queryKey: ["session-context", activeSessionId] });
+      }
+    },
+  });
 
   const archiveMut = useMutation({
     mutationFn: (id: string) => api.archiveSession(id),
@@ -214,6 +281,40 @@ export function ChatWorkbench() {
     </>
   );
 
+  const ctxData = contextQ.data;
+  const isCompacting = Boolean(activeStream?.compactionStatus.active || ctxData?.context.compacting);
+  const sessionBusy =
+    activeStream?.sessionStatus === "running" || activeStream?.sessionStatus === "waiting_input";
+  const compactDisabled =
+    !activeSession ||
+    activeStream?.sessionStatus === "archived" ||
+    sessionBusy ||
+    isCompacting ||
+    compactMut.isPending;
+  const compactTitle = sessionBusy
+    ? "会话运行中，待空闲后再压缩"
+    : activeStream?.sessionStatus === "archived"
+      ? "已归档会话无法压缩"
+      : isCompacting
+        ? "上下文正在压缩中"
+        : "手动压缩上下文历史，释放窗口空间";
+
+  const estimatedTokens = ctxData?.context.estimated_tokens ?? 0;
+  const blockingThreshold =
+    ctxData?.context.blocking_threshold_tokens ?? ctxData?.model.context_window ?? null;
+  const backgroundThreshold = ctxData?.context.background_threshold_tokens ?? null;
+  const usageRatio =
+    blockingThreshold && blockingThreshold > 0 ? estimatedTokens / blockingThreshold : 0;
+  const isCriticalContext = blockingThreshold !== null && usageRatio >= 0.95;
+  const isWarningContext =
+    !isCriticalContext &&
+    ((backgroundThreshold !== null && estimatedTokens >= backgroundThreshold) ||
+      (blockingThreshold !== null && usageRatio >= 0.75));
+
+  const effectiveTodos = activeStream?.hasTodoEvents
+    ? activeStream.todos
+    : (ctxData?.todos ?? activeStream?.todos ?? []);
+
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       {/* Desktop Left Sidebar: Sessions List */}
@@ -260,7 +361,111 @@ export function ChatWorkbench() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {ctxData && (
+                  <span
+                    title={`模型: ${ctxData.model.provider}/${ctxData.model.model_id}\n估算上下文: ${estimatedTokens.toLocaleString()} tokens\n后台压缩阈值: ${backgroundThreshold !== null ? backgroundThreshold.toLocaleString() : "N/A"}\n阻塞压缩阈值: ${blockingThreshold !== null ? blockingThreshold.toLocaleString() : "N/A"}\n模型窗口: ${ctxData.model.context_window !== null ? ctxData.model.context_window.toLocaleString() : "未知"}`}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium tabular-nums transition ${
+                      isCriticalContext
+                        ? "border-[#FECDD3] bg-[#FFF1F2] text-[#BE123C]"
+                        : isWarningContext
+                          ? "border-[#FCD34D] bg-[#FFFBEB] text-[#B45309]"
+                          : "border-[#DCE2EA] bg-[#F8FAFC] text-[#475569]"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        isCriticalContext
+                          ? "bg-[#BE123C]"
+                          : isWarningContext
+                            ? "bg-[#D97706]"
+                            : "bg-[#1D4ED8]"
+                      }`}
+                    />
+                    <span>
+                      {formatTokenCount(estimatedTokens)}
+                      {blockingThreshold !== null ? ` / ${formatTokenCount(blockingThreshold)}` : " tok"}
+                    </span>
+                  </span>
+                )}
+
+                <div ref={compactPopoverRef} className="relative">
+                  <button
+                    type="button"
+                    disabled={compactDisabled}
+                    title={compactTitle}
+                    onClick={() => {
+                      compactMut.reset();
+                      setCompactPopoverOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                      compactDisabled
+                        ? "cursor-not-allowed border-[#E2E7EE] bg-[#F8FAFC] text-[#94A3B8]"
+                        : compactPopoverOpen
+                          ? "border-[#BFDBFE] bg-[#EEF3FC] text-[#1D4ED8]"
+                          : "border-[#D4DCE6] bg-[#FFFFFF] text-[#374151] hover:bg-[#F5F7F9]"
+                    }`}
+                  >
+                    {isCompacting || compactMut.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Layers className="h-3.5 w-3.5" />
+                    )}
+                    {isCompacting ? "压缩中" : "压缩"}
+                  </button>
+
+                  {compactNotice && (
+                    <div className="absolute right-0 top-full z-30 mt-1.5 whitespace-nowrap rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-1 text-[11px] font-medium text-[#0F766E] shadow-sm">
+                      {compactNotice}
+                    </div>
+                  )}
+
+                  {compactPopoverOpen && !compactDisabled && (
+                    <div className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-lg border border-[#D4DCE6] bg-[#FFFFFF] p-3 shadow-[0_8px_24px_rgba(15,23,42,0.12)]">
+                      <div className="text-xs font-semibold text-[#141923]">压缩会话上下文</div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[#5C6676]">
+                        将较早的对话历史总结为检查点摘要，保留近期消息与当前任务清单。
+                      </p>
+                      <textarea
+                        rows={2}
+                        value={compactInstructions}
+                        onChange={(e) => setCompactInstructions(e.target.value)}
+                        placeholder="可选：输入摘要聚焦指令（如保留 API 契约或报错细节）"
+                        className="mt-2 w-full resize-none rounded-md border border-[#CBD4E1] bg-[#FAFBFD] px-2.5 py-1.5 text-xs text-[#141923] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:bg-[#FFFFFF] focus:outline-none"
+                      />
+                      {compactMut.error && (
+                        <div className="mt-1.5 text-[11px] text-[#BE123C]">
+                          {compactMut.error instanceof Error
+                            ? compactMut.error.message
+                            : "触发压缩失败"}
+                        </div>
+                      )}
+                      <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setCompactPopoverOpen(false)}
+                          className="rounded-md px-2.5 py-1 text-xs text-[#5C6676] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={compactMut.isPending}
+                          onClick={() =>
+                            compactMut.mutate({
+                              id: activeSession.id,
+                              instructions: compactInstructions,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md bg-[#1D4ED8] px-3 py-1 text-xs font-medium text-white transition hover:bg-[#1E40AF] disabled:opacity-50"
+                        >
+                          {compactMut.isPending ? "提交中..." : "立即压缩"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <select
                   value={selectedTier}
                   onChange={(e) => setSelectedTier(e.target.value as ModelTier | "")}
@@ -334,11 +539,13 @@ export function ChatWorkbench() {
         )}
       </main>
 
-      {/* Right: Host-side Workspace Explorer */}
+      {/* Right: Host-side Workspace Explorer & Todos */}
       {activeSession && showWorkspacePanel && (
         <WorkspacePanel
           sessionId={activeSession.id}
           refreshSignal={workspaceTick}
+          todos={effectiveTodos}
+          sessionStatus={activeStream?.sessionStatus ?? activeSession.status}
           onClose={toggleWorkspacePanel}
         />
       )}

@@ -78,12 +78,17 @@ export const CompactionModelRuleSchema = z.object({
 
 export const CompactionConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  default_soft_limit_tokens: z.number().int().positive().default(200_000),
+  default_soft_limit_tokens: z.number().int().positive().default(800_000),
   window_ratio_cap: z.number().min(0.1).max(0.98).default(0.8),
   keep_recent_tokens: z.number().int().nonnegative().default(24_000),
   per_model: z.record(CompactionModelRuleSchema).default({
-    "deepseek/deepseek-flash": { soft_limit_tokens: 200_000 },
+    "deepseek/deepseek-flash": { soft_limit_tokens: 800_000 },
   }),
+  summary_model_tier: z.enum(["lite", "pro", "max"]).default("lite"),
+  summary_model_ref: z.string().optional(),
+  summary_thinking_level: z.enum(["off", "minimal", "low"]).default("off"),
+  summary_timeout_ms: z.number().int().positive().default(60_000),
+  summary_max_attempts: z.number().int().positive().max(5).default(2),
 });
 
 export const ModelConfigSchema = z.object({

@@ -20,6 +20,8 @@ import {
   ChevronRight,
   Copy,
   Image as ImageIcon,
+  Layers,
+  Loader2,
   Paperclip,
   Send,
   ShieldAlert,
@@ -215,6 +217,35 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
       continue;
     }
 
+    if (ev.type === "session.compacted") {
+      ensureAssistant(ev);
+      currentAssistantParts.push({
+        type: "data",
+        id: `compact-${ev.id}`,
+        name: "session_compacted",
+        data: {
+          reason: String(ev.payload.reason ?? "manual"),
+          summary: String(ev.payload.summary ?? ""),
+          createdAt: ev.created_at,
+        },
+      });
+      continue;
+    }
+
+    if (ev.type === "session.compaction_failed") {
+      ensureAssistant(ev);
+      currentAssistantParts.push({
+        type: "data",
+        id: `compact-fail-${ev.id}`,
+        name: "compaction_failed",
+        data: {
+          trigger: String(ev.payload.trigger ?? "manual"),
+          message: String(ev.payload.message ?? "上下文压缩失败"),
+        },
+      });
+      continue;
+    }
+
     if (ev.type === "user.interrupt") {
       ensureAssistant(ev);
       currentAssistantParts.push({
@@ -257,6 +288,74 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
 
   flushAssistant(true);
   return messages;
+}
+
+const COMPACTION_REASON_LABEL: Record<string, string> = {
+  manual: "手动触发",
+  threshold: "自动阈值",
+  overflow: "溢出保护",
+};
+
+function CompactionDividerPart({
+  data,
+}: {
+  data: { reason: string; summary: string; createdAt?: number };
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const reasonLabel = COMPACTION_REASON_LABEL[data.reason] ?? data.reason;
+  const timeLabel = data.createdAt
+    ? new Date(data.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : "";
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-[#D4DCE6] bg-[#F8FAFC]">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#475569] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+        )}
+        <Layers className="h-3.5 w-3.5 shrink-0 text-[#0369A1]" />
+        <span className="font-medium text-[#141923]">上下文已压缩</span>
+        <span className="rounded border border-[#CBD7EB] bg-[#EEF3FC] px-1.5 py-0.5 text-[10px] font-medium text-[#1D4ED8]">
+          {reasonLabel}
+        </span>
+        {timeLabel && (
+          <span className="font-mono text-[10px] tabular-nums text-[#8892A2]">{timeLabel}</span>
+        )}
+        <span className="ml-auto text-[11px] text-[#64748B]">
+          {expanded ? "收起摘要" : `展开摘要 (${data.summary.length} 字)`}
+        </span>
+      </button>
+      {expanded && (
+        <div className="max-h-80 overflow-y-auto border-t border-[#E2E7EE] bg-[#FFFFFF] px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap text-[#334155]">
+          {data.summary || "（无摘要内容）"}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CompactionFailedPart({ data }: { data: { trigger: string; message: string } }) {
+  const triggerLabel = COMPACTION_REASON_LABEL[data.trigger] ?? data.trigger;
+  return (
+    <div className="my-2.5 flex items-start gap-2.5 rounded-lg border border-[#F3D19C] bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#9A3412]">
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 font-semibold">
+          <span>上下文压缩失败</span>
+          <span className="rounded border border-[#F5D0A0] bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#78350F]">
+            {triggerLabel}
+          </span>
+        </div>
+        <div className="mt-0.5 leading-relaxed text-[#7C2D12]">{data.message}</div>
+      </div>
+    </div>
+  );
 }
 
 function ReasoningPart({ text }: { text: string }) {
@@ -618,6 +717,8 @@ function AssistantMessageItem() {
                       </div>
                     </div>
                   ),
+                  session_compacted: CompactionDividerPart as never,
+                  compaction_failed: CompactionFailedPart as never,
                   interrupt: () => (
                     <div className="my-2">
                       <span className="inline-flex items-center rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-2.5 py-1 text-[11px] font-medium text-[#BE123C]">
@@ -784,6 +885,37 @@ export function AssistantThread({
         >
           <ArrowDown className="h-4 w-4" />
         </ThreadPrimitive.ScrollToBottom>
+
+        {/* Live Compaction Status Strip */}
+        {stream.compactionStatus.active && (
+          <div
+            className={`shrink-0 border-t px-4 py-2 ${
+              stream.compactionStatus.blocking
+                ? "border-[#F3D19C] bg-[#FFFBEB] text-[#9A3412]"
+                : "border-[#BFDBFE] bg-[#EEF3FC] text-[#1E40AF]"
+            }`}
+          >
+            <div className="mx-auto flex max-w-[780px] items-center gap-2 text-xs">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span className="font-medium">
+                {stream.compactionStatus.blocking
+                  ? "正在阻塞压缩上下文，压缩完成后继续生成..."
+                  : "正在后台压缩上下文..."}
+              </span>
+              {stream.compactionStatus.trigger && (
+                <span className="rounded bg-white/70 px-1.5 py-0.5 text-[10px] font-medium">
+                  {COMPACTION_REASON_LABEL[stream.compactionStatus.trigger] ??
+                    stream.compactionStatus.trigger}
+                </span>
+              )}
+              {stream.compactionStatus.attempt && stream.compactionStatus.attempt > 1 && (
+                <span className="font-mono text-[10px] opacity-80">
+                  第 {stream.compactionStatus.attempt} 次尝试
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Composer */}
         <div className="shrink-0 border-t border-[#E2E7EE] bg-[#FAFBFD] px-4 py-3.5">

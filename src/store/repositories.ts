@@ -687,6 +687,7 @@ export class ControlPlaneRepository {
       await tx.run(`DELETE FROM events WHERE session_id = ?`, sessionId);
       await tx.run(`DELETE FROM event_cursors WHERE session_id = ?`, sessionId);
       await tx.run(`DELETE FROM pending_interactions WHERE session_id = ?`, sessionId);
+      await tx.run(`DELETE FROM idempotent_requests WHERE session_id = ?`, sessionId);
       const count = await tx.runCounted(`DELETE FROM sessions WHERE id = ?`, sessionId);
       deleted = count > 0;
     });
@@ -849,6 +850,49 @@ export class ControlPlaneRepository {
       requestId,
     );
     return row ? this.mapEvent(row) : undefined;
+  }
+
+  async getLatestEventByType(
+    sessionId: string,
+    type: PersistedEventType,
+  ): Promise<PersistedEventRecord | undefined> {
+    const row = await this.db.get<Record<string, unknown>>(
+      `SELECT * FROM events WHERE session_id = ? AND type = ? ORDER BY seq DESC LIMIT 1`,
+      sessionId,
+      type,
+    );
+    return row ? this.mapEvent(row) : undefined;
+  }
+
+  async getIdempotentRequest(
+    sessionId: string,
+    scope: string,
+    requestId: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    const row = await this.db.get<{ response_json: string }>(
+      `SELECT response_json FROM idempotent_requests WHERE session_id = ? AND scope = ? AND request_id = ?`,
+      sessionId,
+      scope,
+      requestId,
+    );
+    return row ? (JSON.parse(row.response_json) as Record<string, unknown>) : undefined;
+  }
+
+  async saveIdempotentRequest(
+    sessionId: string,
+    scope: string,
+    requestId: string,
+    response: Record<string, unknown>,
+  ): Promise<void> {
+    await this.db.run(
+      `INSERT OR IGNORE INTO idempotent_requests (session_id, scope, request_id, response_json, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      sessionId,
+      scope,
+      requestId,
+      JSON.stringify(response),
+      Date.now(),
+    );
   }
 
   async listEvents(

@@ -12,13 +12,22 @@ export interface InFlightMessageSnapshot {
   updated_at: number;
 }
 
+export interface InFlightCompactionStatus {
+  active: boolean;
+  blocking: boolean;
+  trigger?: "manual" | "threshold" | "overflow";
+  attempt?: number;
+  updated_at: number;
+}
+
 /**
- * In-memory pub/sub for SSE subscribers plus current in-flight generation snapshot
- * (used to send `agent.message_snapshot` on SSE reconnect while a response is still streaming).
+ * In-memory pub/sub for SSE subscribers plus current in-flight generation & compaction snapshots
+ * (used to send `agent.message_snapshot` / `session.compaction_status` on SSE reconnect).
  */
 export class SessionEventBus {
   private readonly listeners = new Map<string, Set<SessionStreamListener>>();
   private readonly snapshots = new Map<string, InFlightMessageSnapshot>();
+  private readonly compactionStatuses = new Map<string, InFlightCompactionStatus>();
 
   subscribe(sessionId: string, listener: SessionStreamListener): () => void {
     let set = this.listeners.get(sessionId);
@@ -69,5 +78,17 @@ export class SessionEventBus {
 
   getInFlightSnapshot(sessionId: string): InFlightMessageSnapshot | undefined {
     return this.snapshots.get(sessionId);
+  }
+
+  setCompactionStatus(sessionId: string, status: InFlightCompactionStatus | null): void {
+    if (!status || !status.active) {
+      this.compactionStatuses.delete(sessionId);
+    } else {
+      this.compactionStatuses.set(sessionId, status);
+    }
+  }
+
+  getCompactionStatus(sessionId: string): InFlightCompactionStatus | undefined {
+    return this.compactionStatuses.get(sessionId);
   }
 }

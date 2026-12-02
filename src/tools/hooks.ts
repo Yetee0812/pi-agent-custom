@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { Usage } from "@earendil-works/pi-ai";
 import {
   defineExtension,
   defineSignal,
@@ -9,7 +10,9 @@ import {
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { OffloadingConfig } from "../config/schema.js";
+import type { CompactionConfig, OffloadingConfig } from "../config/schema.js";
+import type { ModelTierRouter } from "../models/router.js";
+import { createCompactionHook } from "../runtime/compaction-hook.js";
 import type { ControlPlaneRepository } from "../store/repositories.js";
 import type { PermissionPolicy, SessionRecord } from "../store/types.js";
 
@@ -25,6 +28,8 @@ export const ToolConfirmationSignal = defineSignal({
 export interface CoreHooksContext {
   repo: ControlPlaneRepository;
   offloading: OffloadingConfig;
+  compaction?: CompactionConfig;
+  modelRouter?: ModelTierRouter;
   resolveSessionByConversation(conversationId: string): Promise<{
     session: SessionRecord;
     permissionPolicy: PermissionPolicy;
@@ -42,6 +47,13 @@ export interface CoreHooksContext {
     sessionId: string;
     toolUseId: string;
     status: "resolved" | "expired" | "aborted";
+  }): Promise<void>;
+  onSummaryUsage?(info: {
+    sessionId: string;
+    conversationId: string;
+    modelKey: string;
+    usage: Usage;
+    durationMs: number;
   }): Promise<void>;
 }
 
@@ -225,6 +237,17 @@ export function createCoreHooksExtension(ctx: CoreHooksContext): Extension {
           return nextResult;
         },
       }),
+      ...(ctx.compaction && ctx.modelRouter
+        ? [
+            createCompactionHook({
+              compactionConfig: ctx.compaction,
+              modelRouter: ctx.modelRouter,
+              resolveSessionByConversation: async (convId) =>
+                (await ctx.resolveSessionByConversation(convId))?.session,
+              onSummaryUsage: ctx.onSummaryUsage,
+            }),
+          ]
+        : []),
     ],
   });
 }

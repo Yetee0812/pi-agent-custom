@@ -78,7 +78,6 @@ export function hasCustomBuildLayers(version: Pick<EnvironmentVersion, "packages
 
 export function generateDockerfile(version: EnvironmentVersion): string {
   const lines: string[] = [
-    "# syntax=docker/dockerfile:1.7",
     `FROM ${version.base_image}`,
     "USER root",
   ];

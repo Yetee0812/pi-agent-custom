@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
+import type { Message, Models, Usage } from "@earendil-works/pi-ai";
+import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
   createRegistry,
   defineExtension,
   Harness,
+  LiveDoc,
   section,
+  UsageDoc,
   type AgentChange,
+  type ContextView,
   type ConversationId,
   type Extension,
   type HarnessSettings,
@@ -49,13 +53,14 @@ import type {
   SessionRecord,
   SessionResourceMount,
   SkillDefinition,
+  TodoItem,
 } from "../store/types.js";
 import {
   createGlobTool,
   createGrepTool,
   createListDirTool,
 } from "../tools/builtin/sandbox-extra.js";
-import { createTodoWriteTool } from "../tools/builtin/todo-write.js";
+import { createTodoWriteTool, createWorkingTodosSection, SessionTodosDoc } from "../tools/builtin/todo-write.js";
 import { createWebFetchTool, WebFetchService } from "../tools/builtin/web-fetch.js";
 import { createWebSearchTool, WebSearchService } from "../tools/builtin/web-search.js";
 import { buildCoordinatorExtension } from "../tools/coordinator/delegate-agent.js";
@@ -79,6 +84,53 @@ export class DomainError extends Error {
     super(message);
     this.name = "DomainError";
   }
+}
+
+export interface SessionContextSnapshot {
+  session_id: string;
+  model: {
+    provider: string;
+    model_id: string;
+    context_window: number | null;
+  };
+  context: {
+    estimated_tokens: number;
+    background_threshold_tokens: number | null;
+    blocking_threshold_tokens: number | null;
+    keep_recent_tokens: number;
+    compaction_enabled: boolean;
+    compacting: boolean;
+  };
+  todos: TodoItem[];
+}
+
+/**
+ * Estimates active context token count from a `pi-durable` `ContextView`, mirroring
+ * `pi-durable`'s internal `estimateContext()` using `@earendil-works/pi-ai/utils/estimate`.
+ */
+export function estimateContextViewTokens(view: ContextView): number {
+  let measured: Message | undefined;
+  const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+  for (let i = view.entries.length - 1; i >= 0 && measured === undefined; i--) {
+    if (view.entries[i]!.id <= after) continue;
+    const contrib = view.contributions[i]!;
+    for (let j = contrib.length - 1; j >= 0; j--) {
+      const msg = contrib[j]!;
+      if (msg.role === "assistant" && calculateContextTokens(msg.usage) > 0) {
+        measured = msg;
+        break;
+      }
+    }
+  }
+  const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+  let tokens =
+    measured !== undefined && measured.role === "assistant"
+      ? calculateContextTokens(measured.usage)
+      : 0;
+  for (const msg of view.messages.slice(from)) {
+    tokens += estimateMessageTokens(msg);
+  }
+  return tokens;
 }
 
 export interface RuntimeOptions {
@@ -165,7 +217,7 @@ export class HarnessRuntimeService {
 
     const settings: HarnessSettings = {
       retry: { enabled: true, maxRetries: 3, baseDelayMs: 1_000 },
-      compaction: this.modelRouter.buildCompactionSettings(cfg.compaction),
+      compaction: this.modelRouter.buildHarnessCompactionSettings(cfg.compaction),
       progress: { partialIntervalMs: 60, outputIntervalMs: 80, persistWithinMs: 1_000 },
       toolExecution: "parallel",
       steeringMode: "one-at-a-time",
@@ -242,10 +294,11 @@ export class HarnessRuntimeService {
       }),
     );
 
-    // 3. Brain-side built-in tools (web_search, web_fetch, todo_write)
+    // 3. Brain-side built-in tools (web_search, web_fetch, todo_write) + working_todos section
     this.registry.install(
       defineExtension({
         name: "harness.brain-tools",
+        sections: [createWorkingTodosSection()],
         tools: [
           createWebSearchTool(this.webSearch, async (convId) => {
             const session = await this.resolveSessionForConversation(convId);
@@ -300,11 +353,13 @@ export class HarnessRuntimeService {
       }),
     );
 
-    // 5. Core hooks (permission confirmation gate + large output offloading)
+    // 5. Core hooks (permission confirmation gate + large output offloading + compaction summary hook)
     this.registry.install(
       createCoreHooksExtension({
         repo: this.repo,
         offloading: this.loadedConfig.config.offloading,
+        compaction: this.loadedConfig.config.compaction,
+        modelRouter: this.modelRouter,
         resolveSessionByConversation: async (convId) => {
           const session = await this.resolveSessionForConversation(convId);
           if (!session) return undefined;
@@ -337,8 +392,54 @@ export class HarnessRuntimeService {
             await this.repo.updateSessionStatus(info.sessionId, "running");
           }
         },
+        onSummaryUsage: async (info) => {
+          await this.recordSummaryUsage(info.conversationId, info.usage);
+        },
       }),
     );
+  }
+
+  private async recordSummaryUsage(conversationId: string, usage: Usage): Promise<void> {
+    if (!this.harness) return;
+    const convId = Number(conversationId) as ConversationId;
+    await this.harness
+      .commit(async (tx) => {
+        const doc = await tx.doc(UsageDoc, convId);
+        const key = "compaction.summary";
+        const existing = Object.hasOwn(doc.tools, key) ? doc.tools[key] : undefined;
+        if (!existing) {
+          doc.tools[key] = {
+            input: usage.input,
+            output: usage.output,
+            cacheRead: usage.cacheRead,
+            cacheWrite: usage.cacheWrite,
+            totalTokens: usage.totalTokens,
+            ...(usage.reasoning !== undefined ? { reasoning: usage.reasoning } : {}),
+            cost: {
+              input: usage.cost.input,
+              output: usage.cost.output,
+              cacheRead: usage.cost.cacheRead,
+              cacheWrite: usage.cost.cacheWrite,
+              total: usage.cost.total,
+            },
+          };
+        } else {
+          existing.input += usage.input;
+          existing.output += usage.output;
+          existing.cacheRead += usage.cacheRead;
+          existing.cacheWrite += usage.cacheWrite;
+          existing.totalTokens += usage.totalTokens;
+          if (usage.reasoning !== undefined) {
+            existing.reasoning = (existing.reasoning ?? 0) + usage.reasoning;
+          }
+          existing.cost.input += usage.cost.input;
+          existing.cost.output += usage.cost.output;
+          existing.cost.cacheRead += usage.cost.cacheRead;
+          existing.cost.cacheWrite += usage.cost.cacheWrite;
+          existing.cost.total += usage.cost.total;
+        }
+      }, BACKGROUND_CONTEXT)
+      .catch(() => {});
   }
 
   private async resolveSessionForConversation(conversationId: string): Promise<SessionRecord | undefined> {
@@ -956,7 +1057,7 @@ export class HarnessRuntimeService {
 
     const compaction = this.modelRouter.buildCompactionSettings(
       this.loadedConfig.config.compaction,
-      overrides.compaction ?? agentVer.compaction,
+      this.resolveCompactionOverride(agentVer, overrides),
       modelRoute.modelRef,
     );
 
@@ -967,6 +1068,19 @@ export class HarnessRuntimeService {
       compaction,
       instructions: overrides.system_prompt ?? agentVer.system_prompt,
       maxTurns: overrides.max_turns ?? agentVer.max_turns ?? undefined,
+    };
+  }
+
+  private resolveCompactionOverride(
+    agentVer: AgentVersion | undefined,
+    overrides: SessionOverrides,
+  ): AgentCompactionOverride | null {
+    const agentComp = agentVer?.compaction;
+    const sessionComp = overrides.compaction;
+    if (!agentComp && !sessionComp) return null;
+    return {
+      ...(agentComp ?? {}),
+      ...(sessionComp ?? {}),
     };
   }
 
@@ -1084,15 +1198,28 @@ export class HarnessRuntimeService {
         const attachments = Array.isArray(p.attachments) ? p.attachments : [];
         const mode = p.mode ?? "normal";
 
-        // Optional mid-session model switch (PRD FR-6)
+        // Optional mid-session model switch (PRD FR-6) — resync compaction settings for the target model
         if (p.model_tier || p.model_ref) {
+          const currentAgent = await conv.agent(BACKGROUND_CONTEXT);
+          const effectiveModelRef =
+            p.model_ref ??
+            (currentAgent.model
+              ? `${currentAgent.model.provider}/${currentAgent.model.modelId}`
+              : undefined);
           const route = this.modelRouter.resolve({
             model_tier: p.model_tier,
-            model_ref: p.model_ref,
+            model_ref: effectiveModelRef,
           });
+          const agentVer = await this.repo.getAgentVersion(session.agent_id, session.agent_version);
+          const compaction = this.modelRouter.buildCompactionSettings(
+            this.loadedConfig.config.compaction,
+            this.resolveCompactionOverride(agentVer, session.overrides),
+            route.modelRef,
+          );
           const change: AgentChange = {
             model: route.modelRef,
-            thinkingLevel: route.thinkingLevel,
+            thinkingLevel: p.model_tier ? route.thinkingLevel : currentAgent.thinkingLevel,
+            compaction,
           };
           await conv.configure(change, BACKGROUND_CONTEXT);
         }
@@ -1312,6 +1439,158 @@ export class HarnessRuntimeService {
     const session = await this.repo.getSession(sessionId);
     if (!session) throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
     return this.repo.listEvents(sessionId, opts);
+  }
+
+  /**
+   * Manually triggers context compaction for an idle session.
+   * Rejects archived sessions (409), concurrent compactions (409 COMPACTION_IN_PROGRESS),
+   * and running/waiting_input sessions (409 SESSION_BUSY). Supports request-level idempotency.
+   */
+  async compactSession(
+    sessionId: string,
+    input?: { instructions?: string; request_id?: string },
+  ): Promise<{
+    httpStatus: number;
+    body: {
+      session_id: string;
+      task_id: string;
+      status: "accepted";
+      duplicate?: boolean;
+    };
+  }> {
+    const session = await this.repo.getSession(sessionId);
+    if (!session) {
+      throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
+    }
+    if (session.status === "archived") {
+      throw new DomainError(409, "SESSION_ARCHIVED", `Session is archived: ${sessionId}`);
+    }
+
+    if (input?.request_id) {
+      const existing = await this.repo.getIdempotentRequest(
+        sessionId,
+        "compact",
+        input.request_id,
+      );
+      if (existing) {
+        return {
+          httpStatus: 200,
+          body: {
+            session_id: String(existing.session_id ?? sessionId),
+            task_id: String(existing.task_id ?? ""),
+            status: "accepted",
+            duplicate: true,
+          },
+        };
+      }
+    }
+
+    const convId = Number(session.conversation_id) as ConversationId;
+    const conv = await this.harness.conversation(convId, BACKGROUND_CONTEXT);
+    if (!conv) {
+      throw new DomainError(500, "CONVERSATION_MISSING", "Underlying conversation not found");
+    }
+
+    const live = await this.harness.snapshot(LiveDoc, convId, BACKGROUND_CONTEXT);
+    if (live?.compactions && live.compactions.length > 0) {
+      throw new DomainError(
+        409,
+        "COMPACTION_IN_PROGRESS",
+        "A compaction task is already running for this session",
+      );
+    }
+
+    const pendingCount = await this.repo.countPendingInteractions(sessionId);
+    if (
+      session.status === "running" ||
+      session.status === "waiting_input" ||
+      Boolean(live?.run) ||
+      pendingCount > 0
+    ) {
+      throw new DomainError(
+        409,
+        "SESSION_BUSY",
+        "Manual compaction is only allowed while the session is idle",
+      );
+    }
+
+    const trimmedInstructions =
+      typeof input?.instructions === "string" && input.instructions.trim().length > 0
+        ? input.instructions.trim()
+        : undefined;
+    const taskId = await conv.compact(trimmedInstructions, BACKGROUND_CONTEXT);
+
+    const responseBody = {
+      session_id: sessionId,
+      task_id: String(taskId),
+      status: "accepted" as const,
+    };
+
+    if (input?.request_id) {
+      await this.repo.saveIdempotentRequest(sessionId, "compact", input.request_id, responseBody);
+    }
+
+    return {
+      httpStatus: 202,
+      body: responseBody,
+    };
+  }
+
+  /**
+   * Returns a lightweight snapshot of the session's active model, estimated context
+   * utilization vs compaction thresholds, and current structured todos. Zero container startup.
+   */
+  async getSessionContext(sessionId: string): Promise<SessionContextSnapshot> {
+    const session = await this.repo.getSession(sessionId);
+    if (!session) {
+      throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
+    }
+
+    const convId = Number(session.conversation_id) as ConversationId;
+    const conv = await this.harness.conversation(convId, BACKGROUND_CONTEXT);
+    if (!conv) {
+      throw new DomainError(500, "CONVERSATION_MISSING", "Underlying conversation not found");
+    }
+
+    const [resolvedAgent, contextView, live, todosDoc, agentVer] = await Promise.all([
+      conv.agent(BACKGROUND_CONTEXT),
+      conv.context(BACKGROUND_CONTEXT),
+      this.harness.snapshot(LiveDoc, convId, BACKGROUND_CONTEXT),
+      this.harness.snapshot(SessionTodosDoc, convId, BACKGROUND_CONTEXT),
+      this.repo.getAgentVersion(session.agent_id, session.agent_version),
+    ]);
+
+    const modelRef =
+      resolvedAgent.model ??
+      this.modelRouter.resolve({
+        model_tier: session.overrides.model_tier ?? agentVer?.model_tier,
+        model_ref: session.overrides.model_ref ?? agentVer?.model_ref,
+      }).modelRef;
+
+    const compactionOverride = this.resolveCompactionOverride(agentVer, session.overrides);
+    const thresholds = this.modelRouter.resolveCompactionThresholds(
+      this.loadedConfig.config.compaction,
+      compactionOverride,
+      modelRef,
+    );
+
+    return {
+      session_id: session.id,
+      model: {
+        provider: modelRef.provider,
+        model_id: modelRef.modelId,
+        context_window: thresholds.contextWindow,
+      },
+      context: {
+        estimated_tokens: estimateContextViewTokens(contextView),
+        background_threshold_tokens: thresholds.backgroundThresholdTokens,
+        blocking_threshold_tokens: thresholds.blockingThresholdTokens,
+        keep_recent_tokens: thresholds.keepRecentTokens,
+        compaction_enabled: thresholds.enabled,
+        compacting: Boolean(live?.compactions && live.compactions.length > 0),
+      },
+      todos: todosDoc?.items ?? [],
+    };
   }
 
   async getGlobalUsage() {

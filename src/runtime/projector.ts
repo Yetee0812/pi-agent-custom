@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
   ConversationId,
@@ -10,7 +11,8 @@ import type {
   RunFailureReason,
 } from "@earendil-works/pi-durable";
 import type { ControlPlaneRepository } from "../store/repositories.js";
-import type { PersistedEventType, SessionStatus, StopReason } from "../store/types.js";
+import type { PersistedEventType, SessionStatus, StopReason, TodoItem } from "../store/types.js";
+import { SessionTodosDoc, summarizeTodoCounts } from "../tools/builtin/todo-write.js";
 import type { SessionEventBus } from "./event-bus.js";
 
 interface WatchState {
@@ -22,6 +24,8 @@ interface WatchState {
   lastToolOutputs: Map<string, string>;
   lastStatus: SessionStatus;
   lastFailureKey: string | null;
+  lastCompactionSignature: string;
+  lastCompactionFailureTaskId: string | null;
   projectedEntryIds: Set<string>;
 }
 
@@ -38,11 +42,55 @@ function mapRunFailureToStopReason(reason: RunFailureReason): StopReason {
   }
 }
 
+export function extractCompactionSummary(entry: EntryRecord): string {
+  const msg = entry.model?.[0];
+  if (!msg || !("content" in msg)) return "";
+  let raw = "";
+  if (typeof msg.content === "string") {
+    raw = msg.content;
+  } else if (Array.isArray(msg.content)) {
+    raw = msg.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\n");
+  }
+  const wrappedMatch = raw.match(/<summary>\r?\n?([\s\S]*?)\r?\n?<\/summary>/);
+  if (wrappedMatch && wrappedMatch[1] !== undefined) {
+    return wrappedMatch[1].trim();
+  }
+  return raw.trim();
+}
+
+function isTodoItemArray(value: unknown): value is TodoItem[] {
+  if (!Array.isArray(value)) return false;
+  return value.every(
+    (item) =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as TodoItem).id === "string" &&
+      typeof (item as TodoItem).content === "string" &&
+      typeof (item as TodoItem).status === "string",
+  );
+}
+
+function canonicalTodosSignature(items: unknown): string {
+  if (!isTodoItemArray(items)) return "[]";
+  return JSON.stringify(
+    items.map((item) => ({
+      id: item.id,
+      content: item.content,
+      status: item.status,
+      ...(typeof item.notes === "string" && item.notes.length > 0 ? { notes: item.notes } : {}),
+    })),
+  );
+}
+
 /**
  * Observes `pi-durable` conversations via `watch()` and projects:
  * 1. Committed entries -> durable `events` table with monotonic `seq` & idempotent `source_key`
- * 2. Live generation partial text/thinking -> ephemeral `agent.message_delta` / `agent.thinking_delta` (no `seq`)
- * 3. Session status transitions (`running` / `waiting_input` / `idle` / `error`) & `pi.usage` sync
+ *    (assistant replies, tool calls/results, compaction summaries, todo updates)
+ * 2. Live generation partial text/thinking, tool output, & compaction status -> ephemeral SSE events (no `seq`)
+ * 3. Session status transitions (`running` / `waiting_input` / `idle` / `error`), compaction failures, & `pi.usage` sync
  */
 export class EventProjector {
   private readonly watches = new Map<string, WatchState>();
@@ -97,12 +145,17 @@ export class EventProjector {
       lastToolOutputs: new Map(),
       lastStatus: session?.status ?? "idle",
       lastFailureKey: null,
+      lastCompactionSignature: "",
+      lastCompactionFailureTaskId: null,
       projectedEntryIds: new Set(),
     };
     this.watches.set(sessionId, state);
 
     // Project any entries that committed before watch attached (crash catch-up)
     await this.processView(state, watch.value);
+
+    // One-time cold-start fallback for non-empty todos if entries aged out of window
+    await this.syncTodosOnAttach(state);
 
     watch.start(async (call) => {
       if (call.kind !== "value") return;
@@ -115,6 +168,7 @@ export class EventProjector {
     if (!state) return;
     this.watches.delete(sessionId);
     this.bus.setInFlightSnapshot(sessionId, null);
+    this.bus.setCompactionStatus(sessionId, null);
     await state.watch.stop().catch(() => {});
   }
 
@@ -125,6 +179,31 @@ export class EventProjector {
     }
   }
 
+  private async syncTodosOnAttach(state: WatchState): Promise<void> {
+    const doc = await this.harness
+      .snapshot(SessionTodosDoc, Number(state.conversationId) as ConversationId, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+    const items = doc?.items ?? [];
+    if (items.length === 0) return;
+
+    const latest = await this.repo.getLatestEventByType(state.sessionId, "session.todos_updated");
+    const docSig = canonicalTodosSignature(items);
+    if (latest && canonicalTodosSignature(latest.payload.items) === docSig) {
+      return;
+    }
+
+    const digest = crypto.createHash("sha256").update(docSig).digest("hex").slice(0, 16);
+    await this.emitPersisted(
+      state.sessionId,
+      "session.todos_updated",
+      {
+        items,
+        counts: summarizeTodoCounts(items),
+      },
+      { sourceKey: `todos:sync:${digest}` },
+    );
+  }
+
   private async processView(state: WatchState, view: ConversationView): Promise<void> {
     const { sessionId } = state;
 
@@ -133,7 +212,7 @@ export class EventProjector {
       const entryIdStr = String(entry.id);
       if (state.projectedEntryIds.has(entryIdStr)) continue;
       state.projectedEntryIds.add(entryIdStr);
-      await this.projectEntry(sessionId, entry);
+      await this.projectEntry(state, entry);
       await this.repo.updateEventCursorEntry(sessionId, entryIdStr);
     }
 
@@ -143,15 +222,21 @@ export class EventProjector {
       await this.repo.updateSessionUsage(sessionId, usage as Record<string, unknown>).catch(() => {});
     }
 
-    // 3. Emit ephemeral streaming deltas from `pi.live`
+    // 3. Emit ephemeral streaming deltas and compaction status from `pi.live`
     const live = view.docs["pi.live"] as LiveState | undefined;
     this.emitLiveDeltas(state, live);
+    this.emitLiveCompactionStatus(state, live);
 
-    // 4. Sync session status transitions
+    // 4. Emit persisted compaction failure once per distinct failed task
+    await this.syncCompactionFailure(state, live);
+
+    // 5. Sync session status transitions
     await this.syncSessionStatus(state, live);
   }
 
-  private async projectEntry(sessionId: string, entry: EntryRecord): Promise<void> {
+  private async projectEntry(state: WatchState, entry: EntryRecord): Promise<void> {
+    const { sessionId, conversationId } = state;
+
     if (entry.kind === "pi.assistant") {
       const assistantMsg = entry.model?.[0];
       if (!assistantMsg || assistantMsg.role !== "assistant") return;
@@ -240,6 +325,54 @@ export class EventProjector {
         },
         { sourceKey: `entry:${entry.id}:tool_result` },
       );
+
+      // Project structured todo updates keyed by tool_use_id (replay-safe & preserves A->B->A transitions)
+      if (msg.toolName === "todo_write" && !msg.isError) {
+        const msgDetails =
+          typeof msg.details === "object" && msg.details !== null
+            ? (msg.details as Record<string, unknown>)
+            : undefined;
+        let items: TodoItem[];
+        if (msgDetails && isTodoItemArray(msgDetails.items)) {
+          items = msgDetails.items;
+        } else {
+          const doc = await this.harness
+            .snapshot(SessionTodosDoc, Number(conversationId) as ConversationId, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+          items = doc?.items ?? [];
+        }
+        await this.emitPersisted(
+          sessionId,
+          "session.todos_updated",
+          {
+            items,
+            counts: summarizeTodoCounts(items),
+          },
+          { sourceKey: `todos:${msg.toolCallId}` },
+        );
+      }
+      return;
+    }
+
+    if (entry.kind === "pi.compaction") {
+      const summary = extractCompactionSummary(entry);
+      const dataObj =
+        typeof entry.data === "object" && entry.data !== null
+          ? (entry.data as Record<string, unknown>)
+          : undefined;
+      const reason = typeof dataObj?.reason === "string" ? dataObj.reason : "manual";
+
+      await this.emitPersisted(
+        sessionId,
+        "session.compacted",
+        {
+          entry_id: entry.id,
+          reason,
+          first_kept_entry_id: entry.head ?? null,
+          summary,
+        },
+        { sourceKey: `entry:${entry.id}:compaction` },
+      );
     }
   }
 
@@ -315,6 +448,65 @@ export class EventProjector {
     for (const oldId of state.lastToolOutputs.keys()) {
       if (!activeToolIds.has(oldId)) state.lastToolOutputs.delete(oldId);
     }
+  }
+
+  private emitLiveCompactionStatus(state: WatchState, live: LiveState | undefined): void {
+    const { sessionId } = state;
+    const compactions = live?.compactions ?? [];
+
+    if (compactions.length > 0) {
+      const blocking = compactions.some((c) => c.blocking);
+      const primary = compactions.find((c) => c.blocking) ?? compactions[0]!;
+      const signature = JSON.stringify(
+        compactions.map((c) => [c.taskId, c.trigger, c.blocking, c.attempt]),
+      );
+      if (signature !== state.lastCompactionSignature) {
+        state.lastCompactionSignature = signature;
+        const now = Date.now();
+        const payload = {
+          active: true,
+          blocking,
+          trigger: primary.trigger,
+          attempt: primary.attempt,
+        };
+        this.bus.setCompactionStatus(sessionId, { ...payload, updated_at: now });
+        this.bus.publishEphemeral({
+          session_id: sessionId,
+          thread_id: sessionId,
+          type: "session.compaction_status",
+          payload,
+          created_at: now,
+        });
+      }
+    } else if (state.lastCompactionSignature !== "") {
+      state.lastCompactionSignature = "";
+      this.bus.setCompactionStatus(sessionId, null);
+      this.bus.publishEphemeral({
+        session_id: sessionId,
+        thread_id: sessionId,
+        type: "session.compaction_status",
+        payload: { active: false, blocking: false },
+        created_at: Date.now(),
+      });
+    }
+  }
+
+  private async syncCompactionFailure(state: WatchState, live: LiveState | undefined): Promise<void> {
+    if (!live?.compactionFailure) return;
+    const taskId = String(live.compactionFailure.taskId);
+    if (state.lastCompactionFailureTaskId === taskId) return;
+    state.lastCompactionFailureTaskId = taskId;
+
+    await this.emitPersisted(
+      state.sessionId,
+      "session.compaction_failed",
+      {
+        task_id: taskId,
+        trigger: live.compactionFailure.trigger,
+        message: live.compactionFailure.error,
+      },
+      { sourceKey: `compaction_failed:${taskId}` },
+    );
   }
 
   private async syncSessionStatus(state: WatchState, live: LiveState | undefined): Promise<void> {

@@ -186,6 +186,11 @@ const SessionCreateSchema = z.object({
   vault_ids: z.array(z.string()).optional(),
 });
 
+const CompactSessionSchema = z.object({
+  instructions: z.string().max(4000).optional(),
+  request_id: z.string().min(1).max(200).optional(),
+});
+
 export function createHttpApp(service: HarnessRuntimeService): Hono {
   const app = new Hono();
 
@@ -461,6 +466,26 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
     return c.json(session);
   });
 
+  app.post("/v1/sessions/:id/compact", async (c) => {
+    let rawBody: unknown = {};
+    const text = await c.req.text();
+    if (text.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(text);
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "Request body must be valid JSON" } }, 400);
+      }
+    }
+    const body = CompactSessionSchema.parse(rawBody);
+    const result = await service.compactSession(c.req.param("id"), body);
+    return c.json(result.body, result.httpStatus as never);
+  });
+
+  app.get("/v1/sessions/:id/context", async (c) => {
+    const ctx = await service.getSessionContext(c.req.param("id"));
+    return c.json(ctx);
+  });
+
   app.delete("/v1/sessions/:id", async (c) => {
     await service.deleteSession(c.req.param("id"));
     return c.json({ id: c.req.param("id"), deleted: true });
@@ -596,6 +621,25 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
                 thinking: snapshot.thinking,
               },
               created_at: snapshot.updated_at,
+            }),
+          });
+        }
+
+        const compactionStatus = service.bus.getCompactionStatus(sessionId);
+        if (compactionStatus?.active) {
+          await stream.writeSSE({
+            event: "session.compaction_status",
+            data: JSON.stringify({
+              session_id: sessionId,
+              thread_id: sessionId,
+              type: "session.compaction_status",
+              payload: {
+                active: compactionStatus.active,
+                blocking: compactionStatus.blocking,
+                ...(compactionStatus.trigger ? { trigger: compactionStatus.trigger } : {}),
+                ...(compactionStatus.attempt !== undefined ? { attempt: compactionStatus.attempt } : {}),
+              },
+              created_at: compactionStatus.updated_at,
             }),
           });
         }

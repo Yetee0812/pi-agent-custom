@@ -225,6 +225,24 @@ export interface FileRecord {
   created_at: number;
 }
 
+export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export type TodoItem = {
+  id: string;
+  content: string;
+  status: TodoStatus;
+  notes?: string;
+  updated_at?: number;
+};
+
+export type TodoCounts = {
+  total: number;
+  pending: number;
+  in_progress: number;
+  completed: number;
+  cancelled: number;
+};
+
 export type PersistedEventType =
   | "user.message"
   | "user.interrupt"
@@ -235,6 +253,9 @@ export type PersistedEventType =
   | "session.status_waiting_input"
   | "session.status_archived"
   | "session.error"
+  | "session.compacted"
+  | "session.compaction_failed"
+  | "session.todos_updated"
   | "agent.message"
   | "agent.thinking"
   | "agent.tool_use"
@@ -249,7 +270,8 @@ export type EphemeralEventType =
   | "agent.message_delta"
   | "agent.thinking_delta"
   | "agent.message_snapshot"
-  | "agent.tool_output_delta";
+  | "agent.tool_output_delta"
+  | "session.compaction_status";
 
 export interface PersistedEventRecord {
   id: string;

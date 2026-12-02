@@ -182,6 +182,15 @@ CREATE TABLE IF NOT EXISTS vault_credentials (
 );
 
 CREATE INDEX IF NOT EXISTS idx_vault_creds_vault ON vault_credentials(vault_id);
+
+CREATE TABLE IF NOT EXISTS idempotent_requests (
+  session_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, scope, request_id)
+);
 `;
 
 /**

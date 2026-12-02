@@ -1,22 +1,30 @@
 import { useQuery } from "@tanstack/react-query";
 import {
+  CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Download,
   Eye,
   EyeOff,
   FileCode2,
   Folder,
+  ListTodo,
+  Loader2,
   RefreshCw,
   X,
+  XCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { WorkspaceTreeEntry } from "../api/types";
+import type { SessionStatus, TodoItem, WorkspaceTreeEntry } from "../api/types";
 
 interface WorkspacePanelProps {
   sessionId: string;
   refreshSignal: number;
+  todos: TodoItem[];
+  sessionStatus: SessionStatus;
   onClose?: () => void;
 }
 
@@ -27,7 +35,135 @@ function getExt(name: string): string {
   return idx >= 0 ? name.slice(idx).toLowerCase() : "";
 }
 
-export function WorkspacePanel({ sessionId, refreshSignal, onClose }: WorkspacePanelProps) {
+function TodosCard({
+  todos,
+  sessionStatus,
+}: {
+  todos: TodoItem[];
+  sessionStatus: SessionStatus;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+
+  const total = todos.length;
+  const completed = todos.filter((t) => t.status === "completed").length;
+  const inProgress = todos.filter((t) => t.status === "in_progress").length;
+  const pending = todos.filter((t) => t.status === "pending").length;
+  const unfinished = inProgress + pending;
+  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  return (
+    <section className="shrink-0 border-b border-[#E2E7EE] bg-[#FFFFFF]">
+      <button
+        type="button"
+        onClick={() => setCollapsed((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-[#F8FAFC]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {collapsed ? (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+          )}
+          <ListTodo className="h-3.5 w-3.5 shrink-0 text-[#1D4ED8]" />
+          <span className="text-[12.5px] font-semibold text-[#141923]">任务进度</span>
+        </div>
+        {total > 0 ? (
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="font-mono text-[11px] font-medium tabular-nums text-[#475569]">
+              {completed}/{total}
+            </span>
+            <span className="rounded border border-[#D4DCE6] bg-[#F5F7F9] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#5C6676]">
+              {pct}%
+            </span>
+          </div>
+        ) : (
+          <span className="text-[11px] text-[#8892A2]">暂无任务</span>
+        )}
+      </button>
+
+      {!collapsed && total > 0 && (
+        <div className="border-t border-[#EDF1F5] px-3.5 pb-3 pt-2.5">
+          {/* Progress Bar */}
+          <div className="mb-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E5EAF0]">
+            <div
+              className="h-full rounded-full bg-[#0F766E] transition-all duration-300"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+
+          {/* Todo Items */}
+          <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+            {todos.map((item) => {
+              const isDone = item.status === "completed";
+              const isCancelled = item.status === "cancelled";
+              const isActive = item.status === "in_progress";
+              return (
+                <div
+                  key={item.id}
+                  className={`rounded-md border px-2.5 py-1.5 text-xs ${
+                    isActive
+                      ? "border-[#BFDBFE] border-l-[3px] border-l-[#1D4ED8] bg-[#F7FAFF]"
+                      : "border-[#EDF1F5] bg-[#FAFBFD]"
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    <span className="mt-0.5 shrink-0">
+                      {isDone ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#0F766E]" />
+                      ) : isActive ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1D4ED8]" />
+                      ) : isCancelled ? (
+                        <XCircle className="h-3.5 w-3.5 text-[#94A3B8]" />
+                      ) : (
+                        <Circle className="h-3.5 w-3.5 text-[#94A3B8]" />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`leading-snug ${
+                          isDone || isCancelled
+                            ? "text-[#8892A2] line-through"
+                            : isActive
+                              ? "font-medium text-[#141923]"
+                              : "text-[#374151]"
+                        }`}
+                      >
+                        {item.content}
+                      </div>
+                      {item.notes && (
+                        <div className="mt-0.5 text-[11px] leading-snug text-[#5C6676]">
+                          {item.notes}
+                        </div>
+                      )}
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] text-[#94A3B8]">
+                      {item.id}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Gentle reminder when session turns idle with unfinished items */}
+          {sessionStatus === "idle" && unfinished > 0 && (
+            <div className="mt-2.5 rounded-md border border-[#F3D19C] bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#9A3412]">
+              会话当前空闲，仍有 <strong className="font-semibold">{unfinished}</strong> 项任务未完成，可继续发送指令推进。
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function WorkspacePanel({
+  sessionId,
+  refreshSignal,
+  todos,
+  sessionStatus,
+  onClose,
+}: WorkspacePanelProps) {
   const [curPath, setCurPath] = useState("");
   const [includeHidden, setIncludeHidden] = useState(false);
   const [selectedFile, setSelectedFile] = useState<WorkspaceTreeEntry | null>(null);
@@ -140,6 +276,9 @@ export function WorkspacePanel({ sessionId, refreshSignal, onClose }: WorkspaceP
           )}
         </div>
       </div>
+
+      {/* Real-time Todos Card */}
+      <TodosCard todos={todos} sessionStatus={sessionStatus} />
 
       {/* Interactive Breadcrumb */}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-[#E2E7EE] bg-[#EEF2F6] px-3 py-1.5 font-mono text-[11px] text-[#475569]">

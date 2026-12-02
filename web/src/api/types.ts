@@ -189,6 +189,56 @@ export interface ToolProvidersInfo {
   builtin_tools: string[];
 }
 
+export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: TodoStatus;
+  notes?: string;
+  updated_at?: number;
+}
+
+export interface TodoCounts {
+  total: number;
+  pending: number;
+  in_progress: number;
+  completed: number;
+  cancelled: number;
+}
+
+export interface CompactionStatusState {
+  active: boolean;
+  blocking: boolean;
+  trigger?: "manual" | "threshold" | "overflow";
+  attempt?: number;
+}
+
+export interface SessionContextSnapshot {
+  session_id: string;
+  model: {
+    provider: string;
+    model_id: string;
+    context_window: number | null;
+  };
+  context: {
+    estimated_tokens: number;
+    background_threshold_tokens: number | null;
+    blocking_threshold_tokens: number | null;
+    keep_recent_tokens: number;
+    compaction_enabled: boolean;
+    compacting: boolean;
+  };
+  todos: TodoItem[];
+}
+
+export interface CompactSessionResponse {
+  session_id: string;
+  task_id: string;
+  status: "accepted";
+  duplicate?: boolean;
+}
+
 export interface PageResult<T> {
   items: T[];
   next_cursor: string | null;

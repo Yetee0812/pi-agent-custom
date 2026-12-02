@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import type { SSEFrame } from "../api/sse";
-import type { PersistedEventRecord, SandboxStatus, SessionStatus } from "../api/types";
+import type {
+  CompactionStatusState,
+  PersistedEventRecord,
+  SandboxStatus,
+  SessionStatus,
+  TodoItem,
+} from "../api/types";
 
 export type NavTab = "workbench" | "environments" | "agents" | "usage";
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
@@ -16,6 +22,9 @@ export interface SessionStreamState {
   sandboxStatus: SandboxStatus;
   connectionStatus: ConnectionStatus;
   resolvedInteractions: Record<string, boolean>;
+  todos: TodoItem[];
+  hasTodoEvents: boolean;
+  compactionStatus: CompactionStatusState;
 }
 
 function emptyStreamState(): SessionStreamState {
@@ -30,6 +39,9 @@ function emptyStreamState(): SessionStreamState {
     sandboxStatus: "cold",
     connectionStatus: "disconnected",
     resolvedInteractions: {},
+    todos: [],
+    hasTodoEvents: false,
+    compactionStatus: { active: false, blocking: false },
   };
 }
 
@@ -46,6 +58,7 @@ interface AppStore {
   setAuthModalOpen: (open: boolean) => void;
   initSessionStream: (sessionId: string, status: SessionStatus, sandboxStatus: SandboxStatus) => void;
   setConnectionStatus: (sessionId: string, status: ConnectionStatus) => void;
+  syncSessionContext: (sessionId: string, todos: TodoItem[], compacting: boolean) => void;
   applySSEFrame: (sessionId: string, frame: SSEFrame) => void;
   clearSessionStream: (sessionId: string) => void;
 }
@@ -92,6 +105,25 @@ export const useAppStore = create<AppStore>((set) => ({
         streams: {
           ...state.streams,
           [sessionId]: { ...cur, connectionStatus },
+        },
+      };
+    }),
+
+  syncSessionContext: (sessionId, todos, compacting) =>
+    set((state) => {
+      const cur = state.streams[sessionId] ?? emptyStreamState();
+      return {
+        streams: {
+          ...state.streams,
+          [sessionId]: {
+            ...cur,
+            ...(cur.hasTodoEvents ? {} : { todos }),
+            compactionStatus: compacting
+              ? { ...cur.compactionStatus, active: true }
+              : cur.compactionStatus.active
+                ? { active: false, blocking: false }
+                : cur.compactionStatus,
+          },
         },
       };
     }),
@@ -163,6 +195,31 @@ export const useAppStore = create<AppStore>((set) => ({
         };
       }
 
+      if (eventType === "session.compaction_status") {
+        const payload = (data.payload ?? {}) as Record<string, unknown>;
+        const active = Boolean(payload.active);
+        const trigger =
+          active && typeof payload.trigger === "string"
+            ? (payload.trigger as CompactionStatusState["trigger"])
+            : undefined;
+        const attempt =
+          active && typeof payload.attempt === "number" ? payload.attempt : undefined;
+        return {
+          streams: {
+            ...state.streams,
+            [sessionId]: {
+              ...cur,
+              compactionStatus: {
+                active,
+                blocking: active ? Boolean(payload.blocking) : false,
+                ...(trigger ? { trigger } : {}),
+                ...(attempt !== undefined ? { attempt } : {}),
+              },
+            },
+          },
+        };
+      }
+
       // Persisted event (has seq)
       const seq = Number(data.seq ?? frame.id ?? 0);
       if (!seq || cur.seenSeqs.has(seq)) return state;
@@ -187,6 +244,8 @@ export const useAppStore = create<AppStore>((set) => ({
       let streamingThinking = cur.streamingThinking;
       let sessionStatus = cur.sessionStatus;
       let sandboxStatus = cur.sandboxStatus;
+      let todos = cur.todos;
+      let hasTodoEvents = cur.hasTodoEvents;
       const liveToolOutputs = { ...cur.liveToolOutputs };
       const resolvedInteractions = { ...cur.resolvedInteractions };
 
@@ -220,6 +279,18 @@ export const useAppStore = create<AppStore>((set) => ({
       } else if (persisted.type === "sandbox.status_changed") {
         const nextSb = String(persisted.payload.sandbox_status ?? "") as SandboxStatus;
         if (nextSb) sandboxStatus = nextSb;
+      } else if (persisted.type === "session.todos_updated") {
+        if (Array.isArray(persisted.payload.items)) {
+          // Replay events in seq order: only update if this is the latest todos event
+          const isLatest =
+            nextEvents
+              .filter((e) => e.type === "session.todos_updated")
+              .at(-1)?.seq === persisted.seq;
+          if (isLatest) {
+            todos = persisted.payload.items as TodoItem[];
+            hasTodoEvents = true;
+          }
+        }
       }
 
       return {
@@ -236,6 +307,8 @@ export const useAppStore = create<AppStore>((set) => ({
             sessionStatus,
             sandboxStatus,
             resolvedInteractions,
+            todos,
+            hasTodoEvents,
           },
         },
       };

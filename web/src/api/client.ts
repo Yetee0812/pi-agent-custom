@@ -1,6 +1,7 @@
 import type {
   AgentRecord,
   AgentVersion,
+  CompactSessionResponse,
   EnvironmentBuildRecord,
   EnvironmentRecord,
   EnvironmentVersion,
@@ -8,6 +9,7 @@ import type {
   ModelUsage,
   PageResult,
   PersistedEventRecord,
+  SessionContextSnapshot,
   SessionRecord,
   ToolProvidersInfo,
   WorkspaceTreeEntry,
@@ -124,6 +126,10 @@ export const api = {
     vault_ids?: string[];
   }) => request<SessionRecord>("POST", "/v1/sessions", payload),
   archiveSession: (id: string) => request<SessionRecord>("POST", `/v1/sessions/${id}/archive`),
+  compactSession: (id: string, payload?: { instructions?: string; request_id?: string }) =>
+    request<CompactSessionResponse>("POST", `/v1/sessions/${id}/compact`, payload ?? {}),
+  getSessionContext: (id: string) =>
+    request<SessionContextSnapshot>("GET", `/v1/sessions/${id}/context`),
   deleteSession: (id: string) => request<{ id: string; deleted: boolean }>("DELETE", `/v1/sessions/${id}`),
 
   // Events
