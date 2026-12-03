@@ -8,7 +8,7 @@ import type {
   TodoItem,
 } from "../api/types";
 
-export type NavTab = "workbench" | "environments" | "agents" | "usage";
+export type NavTab = "workbench" | "memory" | "environments" | "agents" | "usage";
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 export interface SessionStreamState {
@@ -22,6 +22,9 @@ export interface SessionStreamState {
   sandboxStatus: SandboxStatus;
   connectionStatus: ConnectionStatus;
   resolvedInteractions: Record<string, boolean>;
+  resolvedProposals: Record<string, string>;
+  revertedAutoLogs: Record<string, boolean>;
+  distilling: boolean;
   todos: TodoItem[];
   hasTodoEvents: boolean;
   compactionStatus: CompactionStatusState;
@@ -39,6 +42,9 @@ function emptyStreamState(): SessionStreamState {
     sandboxStatus: "cold",
     connectionStatus: "disconnected",
     resolvedInteractions: {},
+    resolvedProposals: {},
+    revertedAutoLogs: {},
+    distilling: false,
     todos: [],
     hasTodoEvents: false,
     compactionStatus: { active: false, blocking: false },
@@ -50,12 +56,14 @@ interface AppStore {
   activeSessionId: string | null;
   showWorkspacePanel: boolean;
   authModalOpen: boolean;
+  pendingClarificationDraft: string | null;
   streams: Record<string, SessionStreamState>;
 
   setActiveTab: (tab: NavTab) => void;
   setActiveSessionId: (id: string | null) => void;
   toggleWorkspacePanel: () => void;
   setAuthModalOpen: (open: boolean) => void;
+  setPendingClarificationDraft: (draft: string | null) => void;
   initSessionStream: (sessionId: string, status: SessionStatus, sandboxStatus: SandboxStatus) => void;
   setConnectionStatus: (sessionId: string, status: ConnectionStatus) => void;
   syncSessionContext: (sessionId: string, todos: TodoItem[], compacting: boolean) => void;
@@ -68,12 +76,14 @@ export const useAppStore = create<AppStore>((set) => ({
   activeSessionId: null,
   showWorkspacePanel: typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   authModalOpen: false,
+  pendingClarificationDraft: null,
   streams: {},
 
   setActiveTab: (activeTab) => set({ activeTab }),
   setActiveSessionId: (activeSessionId) => set({ activeSessionId }),
   toggleWorkspacePanel: () => set((s) => ({ showWorkspacePanel: !s.showWorkspacePanel })),
   setAuthModalOpen: (authModalOpen) => set({ authModalOpen }),
+  setPendingClarificationDraft: (pendingClarificationDraft) => set({ pendingClarificationDraft }),
 
   initSessionStream: (sessionId, status, sandboxStatus) =>
     set((state) => {
@@ -220,6 +230,19 @@ export const useAppStore = create<AppStore>((set) => ({
         };
       }
 
+      if (eventType === "memory.distillation_status") {
+        const payload = (data.payload ?? {}) as Record<string, unknown>;
+        return {
+          streams: {
+            ...state.streams,
+            [sessionId]: {
+              ...cur,
+              distilling: Boolean(payload.active),
+            },
+          },
+        };
+      }
+
       // Persisted event (has seq)
       const seq = Number(data.seq ?? frame.id ?? 0);
       if (!seq || cur.seenSeqs.has(seq)) return state;
@@ -248,6 +271,8 @@ export const useAppStore = create<AppStore>((set) => ({
       let hasTodoEvents = cur.hasTodoEvents;
       const liveToolOutputs = { ...cur.liveToolOutputs };
       const resolvedInteractions = { ...cur.resolvedInteractions };
+      const resolvedProposals = { ...cur.resolvedProposals };
+      const revertedAutoLogs = { ...cur.revertedAutoLogs };
 
       if (persisted.type === "agent.message") {
         streamingText = "";
@@ -291,6 +316,13 @@ export const useAppStore = create<AppStore>((set) => ({
             hasTodoEvents = true;
           }
         }
+      } else if (persisted.type === "memory.proposal_resolved") {
+        const pid = String(persisted.payload.proposal_id ?? "");
+        const st = String(persisted.payload.status ?? "approved");
+        if (pid) resolvedProposals[pid] = st;
+      } else if (persisted.type === "memory.auto_reverted") {
+        const lid = String(persisted.payload.auto_log_id ?? "");
+        if (lid) revertedAutoLogs[lid] = true;
       }
 
       return {
@@ -307,6 +339,8 @@ export const useAppStore = create<AppStore>((set) => ({
             sessionStatus,
             sandboxStatus,
             resolvedInteractions,
+            resolvedProposals,
+            revertedAutoLogs,
             todos,
             hasTodoEvents,
           },

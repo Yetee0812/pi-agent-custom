@@ -21,22 +21,27 @@ def test_health_endpoint() -> None:
 def test_v1_routes_require_bearer_token() -> None:
     app = create_app(Settings(MEMORY_SERVICE_TOKEN="test-secret-token"))
     with TestClient(app) as client:
-        res_missing = client.post("/v1/search")
+        res_missing = client.post("/v1/search", json={"query": "爸爸过敏"})
         assert res_missing.status_code == 401
 
         res_wrong = client.post(
-            "/v1/search", headers={"Authorization": "Bearer wrong-token"}
+            "/v1/search",
+            json={"query": "爸爸过敏"},
+            headers={"Authorization": "Bearer wrong-token"},
         )
         assert res_wrong.status_code == 401
 
+        # Without LLM/Embedding API keys, Graphiti degrades cleanly with 503
         res_ok = client.post(
-            "/v1/search", headers={"Authorization": "Bearer test-secret-token"}
+            "/v1/search",
+            json={"query": "爸爸过敏"},
+            headers={"Authorization": "Bearer test-secret-token"},
         )
-        assert res_ok.status_code == 501
+        assert res_ok.status_code == 503
 
 
 def test_v1_routes_fail_closed_when_token_missing() -> None:
     app = create_app(Settings(MEMORY_SERVICE_TOKEN=""))
     with TestClient(app) as client:
-        res = client.post("/v1/search")
+        res = client.post("/v1/search", json={"query": "test"})
         assert res.status_code == 503

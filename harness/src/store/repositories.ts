@@ -228,6 +228,34 @@ export class ControlPlaneRepository {
     return count > 0;
   }
 
+  async unarchiveEnvironment(id: string): Promise<boolean> {
+    const count = await this.db.runCounted(
+      `UPDATE environments SET archived = 0, updated_at = ? WHERE id = ?`,
+      Date.now(),
+      id,
+    );
+    return count > 0;
+  }
+
+  async countActiveSessionsByEnvironment(environmentId: string): Promise<number> {
+    const row = await this.db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM sessions WHERE environment_id = ? AND status != 'archived'`,
+      environmentId,
+    );
+    return Number(row?.cnt ?? 0);
+  }
+
+  async deleteEnvironment(id: string): Promise<boolean> {
+    let deleted = false;
+    await this.db.transaction(async (tx) => {
+      await tx.run(`DELETE FROM environment_builds WHERE environment_id = ?`, id);
+      await tx.run(`DELETE FROM environment_versions WHERE environment_id = ?`, id);
+      const count = await tx.runCounted(`DELETE FROM environments WHERE id = ?`, id);
+      deleted = count > 0;
+    });
+    return deleted;
+  }
+
   async updateEnvironmentBuildStatus(
     environmentId: string,
     version: number,
@@ -512,11 +540,16 @@ export class ControlPlaneRepository {
     };
   }
 
-  async listAgents(opts?: { cursor?: string; limit?: number }): Promise<PageResult<AgentRecord>> {
+  async listAgents(opts?: {
+    cursor?: string;
+    limit?: number;
+    includeArchived?: boolean;
+  }): Promise<PageResult<AgentRecord>> {
     const limit = Math.min(Math.max(opts?.limit ?? 20, 1), 100);
     const offset = opts?.cursor ? Math.max(0, Number(opts.cursor) || 0) : 0;
+    const where = opts?.includeArchived ? "" : "WHERE archived = 0";
     const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT * FROM agents WHERE archived = 0 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM agents ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
       limit + 1,
       offset,
     );
@@ -538,6 +571,42 @@ export class ControlPlaneRepository {
       items,
       next_cursor: hasMore ? String(offset + limit) : null,
     };
+  }
+
+  async archiveAgent(id: string): Promise<boolean> {
+    const count = await this.db.runCounted(
+      `UPDATE agents SET archived = 1, updated_at = ? WHERE id = ?`,
+      Date.now(),
+      id,
+    );
+    return count > 0;
+  }
+
+  async unarchiveAgent(id: string): Promise<boolean> {
+    const count = await this.db.runCounted(
+      `UPDATE agents SET archived = 0, updated_at = ? WHERE id = ?`,
+      Date.now(),
+      id,
+    );
+    return count > 0;
+  }
+
+  async countActiveSessionsByAgent(agentId: string): Promise<number> {
+    const row = await this.db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM sessions WHERE agent_id = ? AND status != 'archived'`,
+      agentId,
+    );
+    return Number(row?.cnt ?? 0);
+  }
+
+  async deleteAgent(id: string): Promise<boolean> {
+    let deleted = false;
+    await this.db.transaction(async (tx) => {
+      await tx.run(`DELETE FROM agent_versions WHERE agent_id = ?`, id);
+      const count = await tx.runCounted(`DELETE FROM agents WHERE id = ?`, id);
+      deleted = count > 0;
+    });
+    return deleted;
   }
 
   // ==================== Sessions ====================

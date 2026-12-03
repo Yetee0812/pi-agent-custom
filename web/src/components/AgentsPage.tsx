@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Plus, RefreshCw, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { AgentRecord, ModelTier } from "../api/types";
@@ -15,6 +15,12 @@ const ALL_BUILTIN_TOOLS = [
   "todo_write",
   "web_search",
   "web_fetch",
+  "memory_recall",
+  "memory_member_dossier",
+  "memory_metrics_query",
+  "memory_reminders_list",
+  "memory_propose",
+  "memory_export_markdown",
 ];
 
 const INPUT_CLS =
@@ -24,6 +30,8 @@ export function AgentsPage() {
   const qc = useQueryClient();
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<AgentRecord | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [modelTier, setModelTier] = useState<ModelTier>("pro");
@@ -56,7 +64,10 @@ export function AgentsPage() {
     }
   }, [modalOpen]);
 
-  const agentsQ = useQuery({ queryKey: ["agents"], queryFn: () => api.listAgents() });
+  const agentsQ = useQuery({
+    queryKey: ["agents", showArchived],
+    queryFn: () => api.listAgents(showArchived),
+  });
   const providersQ = useQuery({
     queryKey: ["tool-providers"],
     queryFn: () => api.getToolProviders(),
@@ -155,6 +166,33 @@ export function AgentsPage() {
     onError: (err) => setFormErr(err instanceof Error ? err.message : "保存失败"),
   });
 
+  const archiveMut = useMutation({
+    mutationFn: (id: string) => api.archiveAgent(id),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["agents"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "归档失败"),
+  });
+
+  const unarchiveMut = useMutation({
+    mutationFn: (id: string) => api.unarchiveAgent(id),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["agents"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "恢复失败"),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (id: string) => api.deleteAgent(id),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["agents"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "删除失败"),
+  });
+
   const agents = agentsQ.data?.items ?? [];
   const searchProviders = providersQ.data?.web_search.providers ?? [];
 
@@ -169,6 +207,15 @@ export function AgentsPage() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#475569] select-none hover:bg-[#F8FAFC]">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[#CBD4E1] text-[#1D4ED8]"
+              />
+              显示已归档
+            </label>
             <button
               type="button"
               title="刷新列表"
@@ -187,6 +234,19 @@ export function AgentsPage() {
             </button>
           </div>
         </div>
+
+        {actionErr && (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-2.5 text-xs text-[#BE123C]">
+            <span>{actionErr}</span>
+            <button
+              type="button"
+              onClick={() => setActionErr(null)}
+              className="rounded p-0.5 hover:bg-[#FFE4E6]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {agents.length === 0 ? (
           <div className="rounded-lg border border-dashed border-[#CBD4E1] bg-[#FFFFFF] p-10 text-left">
@@ -227,6 +287,11 @@ export function AgentsPage() {
                             <span className="rounded bg-[#EEF2F6] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#475569]">
                               v{agt.latest_version}
                             </span>
+                            {agt.archived && (
+                              <span className="rounded bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#92400E]">
+                                已归档
+                              </span>
+                            )}
                           </div>
                           <div className="font-mono text-[11px] text-[#8892A2]">{agt.id}</div>
                         </div>
@@ -269,14 +334,53 @@ export function AgentsPage() {
                     </div>
                   </div>
 
-                  <div className="mt-4 flex justify-end border-t border-[#EDF1F5] pt-3">
-                    <button
-                      type="button"
-                      onClick={() => openNewVersion(agt)}
-                      className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
-                    >
-                      发布新版本
-                    </button>
+                  <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#EDF1F5] pt-3">
+                    {!agt.archived ? (
+                      <button
+                        type="button"
+                        onClick={() => openNewVersion(agt)}
+                        className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
+                      >
+                        发布新版本
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={unarchiveMut.isPending}
+                        onClick={() => unarchiveMut.mutate(agt.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-1 text-xs font-medium text-[#065F46] transition hover:bg-[#D1FAE5]"
+                      >
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                        恢复启用
+                      </button>
+                    )}
+
+                    <div className="ml-auto flex items-center gap-1">
+                      {!agt.archived && (
+                        <button
+                          type="button"
+                          disabled={archiveMut.isPending}
+                          onClick={() => archiveMut.mutate(agt.id)}
+                          className="rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FEF3C7] hover:text-[#92400E]"
+                          title="归档 Agent（隐藏并停用新建，不影响历史会话，可恢复）"
+                        >
+                          <Archive className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={deleteMut.isPending}
+                        onClick={() => {
+                          if (window.confirm(`确定彻底删除 Agent「${agt.name}」及其所有版本吗？此操作不可恢复。`)) {
+                            deleteMut.mutate(agt.id);
+                          }
+                        }}
+                        className="rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
+                        title="彻底删除 Agent"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               );

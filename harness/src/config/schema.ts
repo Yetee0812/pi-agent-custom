@@ -130,6 +130,22 @@ export const OffloadingConfigSchema = z.object({
   tail_lines: z.number().int().positive().default(40),
 });
 
+export const MemoryConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  service_url: z.string().url().default("http://127.0.0.1:8100"),
+  service_token: z.string().optional(),
+  request_timeout_ms: z.number().int().positive().default(15_000),
+  auto_distill_on_idle: z.boolean().default(true),
+  auto_distill_before_compact: z.boolean().default(true),
+  distill_debounce_ms: z.number().int().nonnegative().default(3_000),
+  distill_model_tier: z.enum(["lite", "pro", "max"]).default("lite"),
+  distill_model_ref: z.string().optional(),
+  auto_commit_l0: z.boolean().default(true),
+  l0_confidence_threshold: z.number().min(0.5).max(1).default(0.85),
+  outbox_poll_interval_ms: z.number().int().positive().default(5_000),
+  max_context_tokens: z.number().int().positive().default(800),
+});
+
 export const HarnessConfigSchema = z.object({
   server: z
     .object({
@@ -146,6 +162,7 @@ export const HarnessConfigSchema = z.object({
   compaction: CompactionConfigSchema.default({}),
   sandbox: SandboxConfigSchema.default({}),
   offloading: OffloadingConfigSchema.default({}),
+  memory: MemoryConfigSchema.default({}),
   tools: z
     .object({
       web_search: WebSearchConfigSchema.default({}),
@@ -160,3 +177,4 @@ export type WebSearchConfig = z.infer<typeof WebSearchConfigSchema>;
 export type WebFetchConfig = z.infer<typeof WebFetchConfigSchema>;
 export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
 export type OffloadingConfig = z.infer<typeof OffloadingConfigSchema>;
+export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;

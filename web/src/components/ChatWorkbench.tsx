@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, FolderOpen, Layers, Loader2, PanelLeft, Plus, Trash2 } from "lucide-react";
+import { Archive, Brain, FolderOpen, Layers, Loader2, PanelLeft, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { connectSessionSSE } from "../api/sse";
@@ -121,6 +121,14 @@ export function ChatWorkbench() {
           frame.event === "session.compaction_status"
         ) {
           void qc.invalidateQueries({ queryKey: ["session-context", activeSessionId] });
+        } else if (
+          frame.event === "memory.proposals_created" ||
+          frame.event === "memory.proposal_resolved" ||
+          frame.event === "memory.auto_saved" ||
+          frame.event === "memory.auto_reverted"
+        ) {
+          void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+          void qc.invalidateQueries({ queryKey: ["memory-proposals"] });
         }
       },
       onStatusChange: (status) => setConnectionStatus(activeSessionId, status),
@@ -145,6 +153,19 @@ export function ChatWorkbench() {
       if (activeSessionId) {
         void qc.invalidateQueries({ queryKey: ["session-context", activeSessionId] });
       }
+    },
+  });
+
+  const distillMut = useMutation({
+    mutationFn: (id: string) => api.distillSession(id),
+    onSuccess: (res) => {
+      const msg = res.skipped
+        ? "暂无新增对话内容可整理"
+        : `整理完成：${res.proposals.length} 条待确认，${res.auto_saved.length} 条自动记`;
+      setCompactNotice(msg);
+      setTimeout(() => setCompactNotice(null), 3500);
+      void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+      void qc.invalidateQueries({ queryKey: ["memory-proposals"] });
     },
   });
 
@@ -388,6 +409,21 @@ export function ChatWorkbench() {
                     </span>
                   </span>
                 )}
+
+                <button
+                  type="button"
+                  disabled={sessionBusy || distillMut.isPending || activeStream.distilling}
+                  title="立即从当前会话增量提取家庭长期记忆"
+                  onClick={() => distillMut.mutate(activeSession.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {distillMut.isPending || activeStream.distilling ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F766E]" />
+                  ) : (
+                    <Brain className="h-3.5 w-3.5 text-[#0F766E]" />
+                  )}
+                  <span className="hidden sm:inline">提取记忆</span>
+                </button>
 
                 <div ref={compactPopoverRef} className="relative">
                   <button

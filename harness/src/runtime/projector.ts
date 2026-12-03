@@ -99,6 +99,9 @@ export class EventProjector {
     private readonly harness: Harness,
     private readonly repo: ControlPlaneRepository,
     private readonly bus: SessionEventBus,
+    private readonly callbacks?: {
+      onSessionIdle?: (sessionId: string, stopReason: StopReason) => void;
+    },
   ) {}
 
   async emitPersisted(
@@ -566,6 +569,7 @@ export class EventProjector {
         await this.emitPersisted(sessionId, "session.status_idle", {
           stop_reason: stopReason,
         });
+        this.callbacks?.onSessionIdle?.(sessionId, stopReason);
       }
     }
   }

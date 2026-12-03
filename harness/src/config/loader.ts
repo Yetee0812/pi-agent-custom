@@ -66,6 +66,12 @@ export function loadOrCreateConfig(options?: {
   if (process.env.HARNESS_HOST_TOOL_SERVER_DIR) parsed.sandbox.host_tool_server_dir = process.env.HARNESS_HOST_TOOL_SERVER_DIR;
   if (process.env.DEEPSEEK_BASE_URL) parsed.models.deepseek_base_url = process.env.DEEPSEEK_BASE_URL;
   if (process.env.DEEPSEEK_MODEL_ID) parsed.models.deepseek_model_id = process.env.DEEPSEEK_MODEL_ID;
+  if (process.env.HARNESS_MEMORY_ENABLED !== undefined) {
+    parsed.memory.enabled =
+      process.env.HARNESS_MEMORY_ENABLED === "true" || process.env.HARNESS_MEMORY_ENABLED === "1";
+  }
+  if (process.env.MEMORY_SERVICE_URL) parsed.memory.service_url = process.env.MEMORY_SERVICE_URL;
+  if (process.env.MEMORY_SERVICE_TOKEN) parsed.memory.service_token = process.env.MEMORY_SERVICE_TOKEN;
 
   let generatedApiKey = false;
   let needsSave = !existed;

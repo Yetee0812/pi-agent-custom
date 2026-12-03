@@ -6,13 +6,35 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { DomainError, type HarnessRuntimeService } from "../runtime/service.js";
 import { listWorkspaceTree, readWorkspaceFile, WorkspacePathError } from "../runtime/workspace.js";
-import type { SessionStatus } from "../store/types.js";
+import type {
+  MemoryDomain,
+  MemoryEntityType,
+  MemoryProposalStatus,
+  MemoryReminderStatus,
+  SessionStatus,
+} from "../store/types.js";
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
   if (ab.length !== bb.length) return false;
   return crypto.timingSafeEqual(ab, bb);
+}
+
+/**
+ * Builds an RFC 5987 compliant Content-Disposition header whose value is strictly ASCII
+ * (preventing Node.js Fetch ByteString TypeError on Chinese/UTF-8 filenames) while preserving
+ * the exact UTF-8 filename for browsers via `filename*=UTF-8''...`.
+ */
+function buildContentDisposition(filename: string): string {
+  const asciiFallback =
+    filename
+      .replace(/[\r\n]/g, "")
+      .replace(/[^\x20-\x7E]/g, "_")
+      .replace(/["\\]/g, "_")
+      .trim() || "download";
+  const encoded = encodeURIComponent(filename.replace(/[\r\n]/g, ""));
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
 const EnvironmentCreateSchema = z.object({
@@ -191,6 +213,86 @@ const CompactSessionSchema = z.object({
   request_id: z.string().min(1).max(200).optional(),
 });
 
+const MemoryEntityCreateSchema = z.object({
+  entity_type: z.enum(["person", "pet", "asset", "device", "place", "org"]).default("person"),
+  canonical_name: z.string().min(1),
+  display_label: z.string().min(1).optional(),
+  domain: z.string().min(1).optional(),
+  core_summary: z.string().optional(),
+  meta: z.record(z.unknown()).optional(),
+  aliases: z.array(z.string()).optional(),
+});
+
+const MemoryEntityUpdateSchema = z.object({
+  canonical_name: z.string().min(1).optional(),
+  display_label: z.string().min(1).optional(),
+  domain: z.string().min(1).optional(),
+  core_summary: z.string().optional(),
+  meta: z.record(z.unknown()).optional(),
+  archived: z.boolean().optional(),
+  aliases: z.array(z.string()).optional(),
+});
+
+const MemoryRelationCreateSchema = z.object({
+  from_entity_id: z.string().min(1),
+  relation_type: z.string().min(1),
+  to_entity_id: z.string().min(1),
+  valid_from: z.string().nullable().optional(),
+  valid_until: z.string().nullable().optional(),
+  meta: z.record(z.unknown()).optional(),
+});
+
+const MemoryMetricCreateSchema = z.object({
+  entity_id: z.string().min(1),
+  domain: z.string().default("health"),
+  metric_key: z.string().min(1),
+  metric_label: z.string().min(1).optional(),
+  value_num: z.number(),
+  unit: z.string().optional(),
+  ref_low: z.number().nullable().optional(),
+  ref_high: z.number().nullable().optional(),
+  abnormal_flag: z.enum(["high", "low", "critical"]).nullable().optional(),
+  measured_at: z.string().min(1),
+  episode_id: z.string().nullable().optional(),
+  file_id: z.string().nullable().optional(),
+  notes: z.string().nullable().optional(),
+});
+
+const MemoryReminderCreateSchema = z.object({
+  entity_id: z.string().nullable().optional(),
+  domain: z.string().default("schedule"),
+  title: z.string().min(1),
+  notes: z.string().optional(),
+  due_at: z.string().min(1),
+  recurrence_rule: z.string().nullable().optional(),
+  advance_notice_days: z.number().int().nonnegative().optional(),
+});
+
+const MemoryReminderUpdateSchema = z.object({
+  title: z.string().min(1).optional(),
+  notes: z.string().optional(),
+  due_at: z.string().min(1).optional(),
+  recurrence_rule: z.string().nullable().optional(),
+  advance_notice_days: z.number().int().nonnegative().optional(),
+  status: z.enum(["active", "done", "snoozed", "cancelled"]).optional(),
+});
+
+const MemoryProposalResolveSchema = z.object({
+  decision: z.enum(["approve", "edit_approve", "reject", "clarify"]),
+  edited_payload: z.record(z.unknown()).optional(),
+  edited_title: z.string().min(1).optional(),
+  edited_summary: z.string().min(1).optional(),
+  target_entity_id: z.string().nullable().optional(),
+  resolution_note: z.string().optional(),
+});
+
+const MemoryProposalBatchResolveSchema = z.object({
+  proposal_ids: z.array(z.string().min(1)).optional(),
+  batch_id: z.string().min(1).optional(),
+  decision: z.enum(["approve", "reject"]),
+  resolution_note: z.string().optional(),
+});
+
 export function createHttpApp(service: HarnessRuntimeService): Hono {
   const app = new Hono();
 
@@ -320,6 +422,19 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
     return c.json({ id: c.req.param("id"), archived: true });
   });
 
+  app.post("/v1/environments/:id/unarchive", async (c) => {
+    const ok = await service.repo.unarchiveEnvironment(c.req.param("id"));
+    if (!ok) {
+      return c.json({ error: { code: "ENVIRONMENT_NOT_FOUND", message: "Environment not found" } }, 404);
+    }
+    return c.json({ id: c.req.param("id"), archived: false });
+  });
+
+  app.delete("/v1/environments/:id", async (c) => {
+    await service.deleteEnvironment(c.req.param("id"));
+    return c.json({ id: c.req.param("id"), deleted: true });
+  });
+
   // ==================== Agents ====================
 
   app.post("/v1/agents", async (c) => {
@@ -331,7 +446,8 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
   app.get("/v1/agents", async (c) => {
     const cursor = c.req.query("cursor");
     const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
-    const page = await service.repo.listAgents({ cursor, limit });
+    const includeArchived = c.req.query("include_archived") === "true";
+    const page = await service.repo.listAgents({ cursor, limit, includeArchived });
     return c.json(page);
   });
 
@@ -347,6 +463,27 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
     const body = AgentVersionSchema.parse(await c.req.json());
     const ver = await service.createAgentVersion(c.req.param("id"), body);
     return c.json(ver, 201);
+  });
+
+  app.post("/v1/agents/:id/archive", async (c) => {
+    const ok = await service.repo.archiveAgent(c.req.param("id"));
+    if (!ok) {
+      return c.json({ error: { code: "AGENT_NOT_FOUND", message: "Agent not found" } }, 404);
+    }
+    return c.json({ id: c.req.param("id"), archived: true });
+  });
+
+  app.post("/v1/agents/:id/unarchive", async (c) => {
+    const ok = await service.repo.unarchiveAgent(c.req.param("id"));
+    if (!ok) {
+      return c.json({ error: { code: "AGENT_NOT_FOUND", message: "Agent not found" } }, 404);
+    }
+    return c.json({ id: c.req.param("id"), archived: false });
+  });
+
+  app.delete("/v1/agents/:id", async (c) => {
+    await service.deleteAgent(c.req.param("id"));
+    return c.json({ id: c.req.param("id"), deleted: true });
   });
 
   // ==================== Tool Providers ====================
@@ -403,7 +540,7 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
         status: 200,
         headers: {
           "Content-Type": rec.mime_type,
-          "Content-Disposition": `attachment; filename="${rec.filename.replace(/"/g, "")}"`,
+          "Content-Disposition": buildContentDisposition(rec.filename),
         },
       });
     }
@@ -515,7 +652,7 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
       status: 200,
       headers: {
         "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename="${file.filename.replace(/"/g, "")}"`,
+        "Content-Disposition": buildContentDisposition(file.filename),
         "Content-Length": String(file.size_bytes),
       },
     });
@@ -675,6 +812,220 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
   app.get("/v1/usage", async (c) => {
     const usage = await service.getGlobalUsage();
     return c.json(usage);
+  });
+
+  // ==================== Family Long-Term Memory ====================
+
+  app.get("/v1/memory/overview", async (c) => {
+    const overview = await service.getMemoryOverview();
+    return c.json(overview);
+  });
+
+  app.get("/v1/memory/entities", async (c) => {
+    const entityType = c.req.query("entity_type") as MemoryEntityType | undefined;
+    const domain = c.req.query("domain");
+    const includeArchived = c.req.query("include_archived") === "true";
+    const items = await service.memoryRepo.listEntities({
+      entity_type: entityType,
+      domain,
+      include_archived: includeArchived,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/v1/memory/entities", async (c) => {
+    const body = MemoryEntityCreateSchema.parse(await c.req.json());
+    const entity = await service.memoryRepo.createEntity({
+      ...body,
+      domain: body.domain as MemoryDomain | undefined,
+    });
+    return c.json(entity, 201);
+  });
+
+  app.patch("/v1/memory/entities/:id", async (c) => {
+    const body = MemoryEntityUpdateSchema.parse(await c.req.json());
+    const updated = await service.memoryRepo.updateEntity(c.req.param("id"), {
+      ...body,
+      domain: body.domain as MemoryDomain | undefined,
+    });
+    if (!updated) {
+      return c.json({ error: { code: "ENTITY_NOT_FOUND", message: "Memory entity not found" } }, 404);
+    }
+    return c.json(updated);
+  });
+
+  app.delete("/v1/memory/entities/:id", async (c) => {
+    const updated = await service.memoryRepo.updateEntity(c.req.param("id"), { archived: true });
+    if (!updated) {
+      return c.json({ error: { code: "ENTITY_NOT_FOUND", message: "Memory entity not found" } }, 404);
+    }
+    return c.json({ id: updated.id, archived: true });
+  });
+
+  app.get("/v1/memory/entities/:id/dossier", async (c) => {
+    const dossier = await service.memoryRepo.getMemberDossier(c.req.param("id"));
+    if (!dossier) {
+      return c.json({ error: { code: "ENTITY_NOT_FOUND", message: "Memory entity not found" } }, 404);
+    }
+    return c.json(dossier);
+  });
+
+  app.get("/v1/memory/relations", async (c) => {
+    const entityId = c.req.query("entity_id");
+    const statusParam = c.req.query("status") as "active" | "ended" | undefined;
+    const items = await service.memoryRepo.listRelations({
+      entity_id: entityId,
+      status: statusParam,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/v1/memory/relations", async (c) => {
+    const body = MemoryRelationCreateSchema.parse(await c.req.json());
+    const rel = await service.memoryRepo.createRelation(body);
+    return c.json(rel, 201);
+  });
+
+  app.delete("/v1/memory/relations/:id", async (c) => {
+    const ended = await service.memoryRepo.endRelation(c.req.param("id"));
+    if (!ended) {
+      return c.json({ error: { code: "RELATION_NOT_FOUND", message: "Memory relation not found" } }, 404);
+    }
+    return c.json(ended);
+  });
+
+  app.get("/v1/memory/metrics", async (c) => {
+    const entityId = c.req.query("entity_id");
+    const metricKey = c.req.query("metric_key");
+    const fromDate = c.req.query("from_date");
+    const toDate = c.req.query("to_date");
+
+    if (entityId && metricKey) {
+      const series = await service.memoryRepo.queryMetricSeries({
+        entity_id: entityId,
+        metric_key: metricKey,
+        from_date: fromDate,
+        to_date: toDate,
+      });
+      return c.json(series);
+    }
+    const keys = await service.memoryRepo.listMetricKeys(entityId);
+    return c.json({ keys });
+  });
+
+  app.post("/v1/memory/metrics", async (c) => {
+    const body = MemoryMetricCreateSchema.parse(await c.req.json());
+    const metric = await service.memoryRepo.recordMetric({
+      ...body,
+      domain: body.domain as MemoryDomain,
+    });
+    return c.json(metric, 201);
+  });
+
+  app.get("/v1/memory/reminders", async (c) => {
+    const entityId = c.req.query("entity_id");
+    const domain = c.req.query("domain");
+    const statusParam = c.req.query("status") as MemoryReminderStatus | undefined;
+    const dueBefore = c.req.query("due_before");
+    const items = await service.memoryRepo.listReminders({
+      entity_id: entityId,
+      domain,
+      status: statusParam,
+      due_before: dueBefore,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/v1/memory/reminders", async (c) => {
+    const body = MemoryReminderCreateSchema.parse(await c.req.json());
+    const rem = await service.memoryRepo.createReminder({
+      ...body,
+      domain: body.domain as MemoryDomain,
+    });
+    return c.json(rem, 201);
+  });
+
+  app.patch("/v1/memory/reminders/:id", async (c) => {
+    const body = MemoryReminderUpdateSchema.parse(await c.req.json());
+    const res = await service.memoryRepo.updateReminder(c.req.param("id"), body);
+    if (!res) {
+      return c.json({ error: { code: "REMINDER_NOT_FOUND", message: "Memory reminder not found" } }, 404);
+    }
+    return c.json(res);
+  });
+
+  app.get("/v1/memory/proposals", async (c) => {
+    const statusParam = (c.req.query("status") ?? "pending") as MemoryProposalStatus | "all";
+    const sessionId = c.req.query("session_id");
+    const batchId = c.req.query("batch_id");
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+    const items = await service.memoryRepo.listProposals({
+      status: statusParam,
+      session_id: sessionId,
+      batch_id: batchId,
+      limit,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/v1/memory/proposals/batch-resolve", async (c) => {
+    const body = MemoryProposalBatchResolveSchema.parse(await c.req.json());
+    const res = await service.batchResolveMemoryProposals(body);
+    return c.json(res);
+  });
+
+  app.post("/v1/memory/proposals/:id/resolve", async (c) => {
+    const body = MemoryProposalResolveSchema.parse(await c.req.json());
+    const res = await service.resolveMemoryProposal(c.req.param("id"), body);
+    return c.json(res);
+  });
+
+  app.get("/v1/memory/auto-logs", async (c) => {
+    const sessionId = c.req.query("session_id");
+    const statusParam = c.req.query("status") as "committed" | "reverted" | undefined;
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+    const items = await service.memoryRepo.listAutoLogs({
+      session_id: sessionId,
+      status: statusParam,
+      limit,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/v1/memory/auto-logs/:id/revert", async (c) => {
+    const log = await service.revertMemoryAutoLog(c.req.param("id"));
+    return c.json(log);
+  });
+
+  app.post("/v1/sessions/:id/distill", async (c) => {
+    const result = await service.distillSessionMemory(c.req.param("id"));
+    return c.json(result);
+  });
+
+  app.get("/v1/memory/export/:entityId", async (c) => {
+    const formatParam = c.req.query("format") === "full" ? "full" : "medical_brief";
+    const exported = await service.exportMemoryMarkdown(c.req.param("entityId"), formatParam);
+    if (c.req.query("download") === "true") {
+      return new Response(exported.markdown, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Content-Disposition": buildContentDisposition(exported.filename),
+        },
+      });
+    }
+    return c.json(exported);
+  });
+
+  app.get("/v1/memory/graph/overview", async (c) => {
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : 200;
+    const graph = await service.memoryClient.graphOverview(limit);
+    return c.json(graph);
+  });
+
+  app.post("/v1/memory/admin/rebuild", async (c) => {
+    const res = await service.rebuildMemoryGraph();
+    return c.json(res);
   });
 
   return app;

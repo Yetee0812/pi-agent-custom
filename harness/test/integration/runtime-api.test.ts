@@ -1461,4 +1461,88 @@ describe("Runtime & HTTP API Integration (fauxProvider + SQLite WAL)", () => {
     expect(fallbackModelsCalled).toContain("broken-summary");
     expect(fallbackModelsCalled.at(-1)).toBe("main-fallback");
   });
+
+  it("supports archive, unarchive, and delete with active-session protection for both agents and environments", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-arch-del-"));
+    cleanups.push(async () => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const rt = createFauxRuntime(dir);
+    const service = await HarnessRuntimeService.create({
+      loadedConfig: rt.loadedConfig,
+      customModels: rt.models,
+      dockerClient: createNoopDockerClient(),
+      skipOrphanRecovery: true,
+      skipReaper: true,
+    });
+    cleanups.push(async () => {
+      await service.close();
+    });
+
+    const app = createHttpApp(service);
+    const headers = {
+      Authorization: `Bearer ${rt.loadedConfig.apiKey}`,
+      "Content-Type": "application/json",
+    };
+
+    const env = await service.createEnvironment({ name: "temp-env", base_image: "alpine:3.20" });
+    const agt = await service.createAgent({
+      name: "temp-agent",
+      model_ref: "faux/flash-vision",
+      builtin_tools: [],
+    });
+    const ses = await service.createSession({ agent_id: agt.id, environment_id: env.id });
+
+    // Downloading a workspace file with a UTF-8 Chinese filename must succeed (RFC 5987 header)
+    const cnFileName = "雷永康_体检报告_2026-11-05_更正版.md";
+    fs.writeFileSync(path.join(ses.workspace_dir, cnFileName), "# 体检报告\n正常", "utf8");
+    const dlRes = await app.request(
+      `/v1/sessions/${ses.id}/workspace/content?path=${encodeURIComponent(cnFileName)}`,
+      { headers },
+    );
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-disposition")).toContain(
+      `filename*=UTF-8''${encodeURIComponent(cnFileName)}`,
+    );
+    expect(await dlRes.text()).toContain("体检报告");
+
+    // Deleting while an active session uses them returns 409
+    const delAgtBusy = await app.request(`/v1/agents/${agt.id}`, { method: "DELETE", headers });
+    expect(delAgtBusy.status).toBe(409);
+    const delEnvBusy = await app.request(`/v1/environments/${env.id}`, { method: "DELETE", headers });
+    expect(delEnvBusy.status).toBe(409);
+
+    // Archive hides them from default list, exposes via include_archived=true, blocks new session
+    expect((await app.request(`/v1/agents/${agt.id}/archive`, { method: "POST", headers })).status).toBe(200);
+    expect((await app.request(`/v1/environments/${env.id}/archive`, { method: "POST", headers })).status).toBe(200);
+
+    const activeAgents = (await (await app.request("/v1/agents", { headers })).json()) as { items: unknown[] };
+    expect(activeAgents.items).toHaveLength(0);
+    const allAgents = (await (await app.request("/v1/agents?include_archived=true", { headers })).json()) as {
+      items: Array<{ id: string; archived: boolean }>;
+    };
+    expect(allAgents.items).toHaveLength(1);
+    expect(allAgents.items[0]!.archived).toBe(true);
+
+    const createBlocked = await app.request("/v1/sessions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ agent_id: agt.id, environment_id: env.id }),
+    });
+    expect(createBlocked.status).toBe(409);
+
+    // Unarchive restores both
+    expect((await app.request(`/v1/agents/${agt.id}/unarchive`, { method: "POST", headers })).status).toBe(200);
+    expect((await app.request(`/v1/environments/${env.id}/unarchive`, { method: "POST", headers })).status).toBe(200);
+    const restoredAgents = (await (await app.request("/v1/agents", { headers })).json()) as { items: unknown[] };
+    expect(restoredAgents.items).toHaveLength(1);
+
+    // Once the session is archived, deleting agent & environment succeeds
+    await service.archiveSession(ses.id);
+    expect((await app.request(`/v1/agents/${agt.id}`, { method: "DELETE", headers })).status).toBe(200);
+    expect((await app.request(`/v1/environments/${env.id}`, { method: "DELETE", headers })).status).toBe(200);
+    expect((await app.request(`/v1/agents/${agt.id}`, { headers })).status).toBe(404);
+    expect((await app.request(`/v1/environments/${env.id}`, { headers })).status).toBe(404);
+  });
 });

@@ -22,6 +22,11 @@ import {
 } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import type { LoadedConfig } from "../config/loader.js";
+import { MemoryServiceClient } from "../memory/client.js";
+import { MEMORY_TOOL_NAMES } from "../memory/context-section.js";
+import { TurnDistillationWorker, type DistillResult } from "../memory/distiller.js";
+import { exportMemberMarkdown, type ExportFormat } from "../memory/exporter.js";
+import { MemorySyncOutboxWorker } from "../memory/outbox.js";
 import { ModelTierRouter } from "../models/router.js";
 import { DockerClient } from "../sandbox/docker.js";
 import { EnvironmentBuilder, validateEnvVars } from "../sandbox/env-builder.js";
@@ -29,6 +34,7 @@ import { LazyDockerExecutionEnv } from "../sandbox/execution-env.js";
 import { LazySandboxManager } from "../sandbox/manager.js";
 import { encryptSecret } from "../store/crypto.js";
 import { openSharedSqlite, type SharedSqliteBundle } from "../store/database.js";
+import { MemoryRepository, type ResolveProposalResult } from "../store/memory-repository.js";
 import { ControlPlaneRepository, newId } from "../store/repositories.js";
 import type {
   AgentCompactionOverride,
@@ -61,6 +67,7 @@ import {
   createListDirTool,
 } from "../tools/builtin/sandbox-extra.js";
 import { createTodoWriteTool, createWorkingTodosSection, SessionTodosDoc } from "../tools/builtin/todo-write.js";
+import { createFamilyMemoryExtension } from "../tools/builtin/family-memory.js";
 import { createWebFetchTool, WebFetchService } from "../tools/builtin/web-fetch.js";
 import { createWebSearchTool, WebSearchService } from "../tools/builtin/web-search.js";
 import { buildCoordinatorExtension } from "../tools/coordinator/delegate-agent.js";
@@ -137,6 +144,7 @@ export interface RuntimeOptions {
   loadedConfig: LoadedConfig;
   customModels?: Models;
   dockerClient?: DockerClient;
+  memoryFetch?: typeof fetch;
   skipOrphanRecovery?: boolean;
   skipReaper?: boolean;
 }
@@ -145,6 +153,10 @@ export class HarnessRuntimeService {
   readonly loadedConfig: LoadedConfig;
   readonly sqlite!: SharedSqliteBundle;
   readonly repo!: ControlPlaneRepository;
+  readonly memoryRepo!: MemoryRepository;
+  readonly memoryClient: MemoryServiceClient;
+  readonly memoryOutbox!: MemorySyncOutboxWorker;
+  readonly memoryDistiller!: TurnDistillationWorker;
   readonly docker: DockerClient;
   readonly builder!: EnvironmentBuilder;
   readonly sandboxManager!: LazySandboxManager;
@@ -169,6 +181,10 @@ export class HarnessRuntimeService {
     this.modelRouter = new ModelTierRouter(options.loadedConfig.config, options.customModels);
     this.webSearch = new WebSearchService(options.loadedConfig.config.tools.web_search);
     this.webFetch = new WebFetchService(options.loadedConfig.config.tools.web_fetch);
+    this.memoryClient = new MemoryServiceClient(
+      options.loadedConfig.config.memory,
+      options.memoryFetch,
+    );
     this.registry = createRegistry();
     this.bus = new SessionEventBus();
   }
@@ -187,6 +203,14 @@ export class HarnessRuntimeService {
 
     const repo = new ControlPlaneRepository(sqlite.db);
     (this as { repo: ControlPlaneRepository }).repo = repo;
+
+    const memoryRepo = new MemoryRepository(sqlite.db);
+    (this as { memoryRepo: MemoryRepository }).memoryRepo = memoryRepo;
+
+    const memoryOutbox = new MemorySyncOutboxWorker(memoryRepo, this.memoryClient, {
+      pollIntervalMs: cfg.memory.outbox_poll_interval_ms,
+    });
+    (this as { memoryOutbox: MemorySyncOutboxWorker }).memoryOutbox = memoryOutbox;
 
     const builder = new EnvironmentBuilder(this.docker, repo);
     (this as { builder: EnvironmentBuilder }).builder = builder;
@@ -250,8 +274,58 @@ export class HarnessRuntimeService {
     );
     (this as { harness: Harness }).harness = harness;
 
-    const projector = new EventProjector(harness, repo, this.bus);
+    const projector = new EventProjector(harness, repo, this.bus, {
+      onSessionIdle: (sessionId, stopReason) => {
+        if (stopReason === "end_turn" && cfg.memory.enabled && cfg.memory.auto_distill_on_idle) {
+          this.memoryDistiller.scheduleOnIdle(sessionId);
+        }
+      },
+    });
     (this as { projector: EventProjector }).projector = projector;
+
+    const memoryDistiller = new TurnDistillationWorker({
+      config: cfg.memory,
+      harness,
+      modelRouter: this.modelRouter,
+      memoryRepo,
+      memoryClient: this.memoryClient,
+      resolveSession: async (sessionId) => {
+        const s = await repo.getSession(sessionId);
+        return s ? { id: s.id, conversation_id: s.conversation_id } : undefined;
+      },
+      onDistillationStatus: ({ sessionId, active }) => {
+        this.bus.publishEphemeral({
+          session_id: sessionId,
+          thread_id: sessionId,
+          type: "memory.distillation_status",
+          payload: { active, session_id: sessionId },
+          created_at: Date.now(),
+        });
+      },
+      onProposalsCreated: async ({ sessionId, batchId, proposals, source }) => {
+        await projector.emitPersisted(
+          sessionId,
+          "memory.proposals_created",
+          {
+            batch_id: batchId,
+            source,
+            count: proposals.length,
+            proposals,
+          },
+          { sourceKey: `mem_proposals:${batchId}` },
+        );
+      },
+      onAutoSaved: async ({ sessionId, logs }) => {
+        await projector.emitPersisted(sessionId, "memory.auto_saved", {
+          count: logs.length,
+          logs,
+        });
+      },
+      onDistillUsage: async ({ conversationId, usage }) => {
+        await this.recordToolUsage(conversationId, "memory.distillation", usage);
+      },
+    });
+    (this as { memoryDistiller: TurnDistillationWorker }).memoryDistiller = memoryDistiller;
 
     // Emit sandbox.status_changed persisted events
     sandboxManager.onStatusChange(async (sessionId, status, detail) => {
@@ -278,6 +352,7 @@ export class HarnessRuntimeService {
 
     if (!options.skipReaper) {
       sandboxManager.startReaper(10_000);
+      memoryOutbox.start();
       this.startDailyBackupAndCleanup();
     }
   }
@@ -353,7 +428,32 @@ export class HarnessRuntimeService {
       }),
     );
 
-    // 5. Core hooks (permission confirmation gate + large output offloading + compaction summary hook)
+    // 5. Family Long-Term Memory extension (family_context section + 6 zero-container Brain tools)
+    this.registry.install(
+      createFamilyMemoryExtension({
+        config: this.loadedConfig.config.memory,
+        memoryRepo: this.memoryRepo,
+        memoryClient: this.memoryClient,
+        resolveSessionByConversation: async (convId) =>
+          this.resolveSessionForConversation(convId),
+        onProposalsCreated: async ({ sessionId, batchId, proposals, source }) => {
+          if (!this.projector) return;
+          await this.projector.emitPersisted(
+            sessionId,
+            "memory.proposals_created",
+            {
+              batch_id: batchId,
+              source,
+              count: proposals.length,
+              proposals,
+            },
+            { sourceKey: `mem_proposals:${batchId}` },
+          );
+        },
+      }),
+    );
+
+    // 6. Core hooks (permission confirmation gate + large output offloading + compaction summary hook)
     this.registry.install(
       createCoreHooksExtension({
         repo: this.repo,
@@ -392,20 +492,26 @@ export class HarnessRuntimeService {
             await this.repo.updateSessionStatus(info.sessionId, "running");
           }
         },
+        beforeCompactDistill: async (sessionId) => {
+          const memCfg = this.loadedConfig.config.memory;
+          if (!memCfg.enabled || !memCfg.auto_distill_before_compact || !this.memoryDistiller) {
+            return;
+          }
+          await this.memoryDistiller.distillSession(sessionId, { trigger: "before_compact" });
+        },
         onSummaryUsage: async (info) => {
-          await this.recordSummaryUsage(info.conversationId, info.usage);
+          await this.recordToolUsage(info.conversationId, "compaction.summary", info.usage);
         },
       }),
     );
   }
 
-  private async recordSummaryUsage(conversationId: string, usage: Usage): Promise<void> {
+  private async recordToolUsage(conversationId: string, key: string, usage: Usage): Promise<void> {
     if (!this.harness) return;
     const convId = Number(conversationId) as ConversationId;
     await this.harness
       .commit(async (tx) => {
         const doc = await tx.doc(UsageDoc, convId);
-        const key = "compaction.summary";
         const existing = Object.hasOwn(doc.tools, key) ? doc.tools[key] : undefined;
         if (!existing) {
           doc.tools[key] = {
@@ -598,6 +704,22 @@ export class HarnessRuntimeService {
     return this.builder.triggerBuild(ver, buildSecrets);
   }
 
+  async deleteEnvironment(environmentId: string): Promise<void> {
+    const env = await this.repo.getEnvironment(environmentId);
+    if (!env) {
+      throw new DomainError(404, "ENVIRONMENT_NOT_FOUND", `Environment not found: ${environmentId}`);
+    }
+    const activeCount = await this.repo.countActiveSessionsByEnvironment(environmentId);
+    if (activeCount > 0) {
+      throw new DomainError(
+        409,
+        "ENVIRONMENT_IN_USE",
+        `仍有 ${activeCount} 个未归档会话正在使用该沙箱模板，请先归档或删除对应会话，或改为「归档」模板`,
+      );
+    }
+    await this.repo.deleteEnvironment(environmentId);
+  }
+
   // ==================== Agents API ====================
 
   private validateBuiltinTools(builtinTools: (string | BuiltinToolMount)[]): void {
@@ -701,6 +823,9 @@ export class HarnessRuntimeService {
     if (!existing || !existing.current) {
       throw new DomainError(404, "AGENT_NOT_FOUND", `Agent not found: ${agentId}`);
     }
+    if (existing.archived) {
+      throw new DomainError(409, "AGENT_ARCHIVED", `Agent is archived: ${agentId}`);
+    }
     const prev = existing.current;
     const builtinTools = input.builtin_tools ?? prev.builtin_tools;
     this.validateBuiltinTools(builtinTools);
@@ -730,6 +855,22 @@ export class HarnessRuntimeService {
     return created;
   }
 
+  async deleteAgent(agentId: string): Promise<void> {
+    const agent = await this.repo.getAgent(agentId);
+    if (!agent) {
+      throw new DomainError(404, "AGENT_NOT_FOUND", `Agent not found: ${agentId}`);
+    }
+    const activeCount = await this.repo.countActiveSessionsByAgent(agentId);
+    if (activeCount > 0) {
+      throw new DomainError(
+        409,
+        "AGENT_IN_USE",
+        `仍有 ${activeCount} 个未归档会话正在使用该 Agent，请先归档或删除对应会话，或改为「归档」该 Agent`,
+      );
+    }
+    await this.repo.deleteAgent(agentId);
+  }
+
   // ==================== Tool Providers Discovery ====================
 
   listToolProviders() {
@@ -756,6 +897,7 @@ export class HarnessRuntimeService {
         "todo_write",
         "web_search",
         "web_fetch",
+        ...MEMORY_TOOL_NAMES,
       ],
     };
   }
@@ -846,6 +988,9 @@ export class HarnessRuntimeService {
     if (!agent) {
       throw new DomainError(404, "AGENT_NOT_FOUND", `Agent not found: ${input.agent_id}`);
     }
+    if (agent.archived) {
+      throw new DomainError(409, "AGENT_ARCHIVED", `Agent is archived: ${input.agent_id}`);
+    }
     const agentVersionNum = input.agent_version ?? agent.latest_version;
     const agentVer = await this.repo.getAgentVersion(input.agent_id, agentVersionNum);
     if (!agentVer) {
@@ -858,6 +1003,13 @@ export class HarnessRuntimeService {
         404,
         "ENVIRONMENT_NOT_FOUND",
         `Environment not found: ${input.environment_id}`,
+      );
+    }
+    if (env.archived) {
+      throw new DomainError(
+        409,
+        "ENVIRONMENT_ARCHIVED",
+        `Environment is archived: ${input.environment_id}`,
       );
     }
     const envVersionNum = input.environment_version ?? env.latest_version;
@@ -1194,6 +1346,7 @@ export class HarnessRuntimeService {
 
     switch (body.type) {
       case "user.message": {
+        this.memoryDistiller?.cancelScheduled(sessionId);
         const textContent = typeof p.content === "string" ? p.content : "";
         const attachments = Array.isArray(p.attachments) ? p.attachments : [];
         const mode = p.mode ?? "normal";
@@ -1231,6 +1384,7 @@ export class HarnessRuntimeService {
           | { type: "image"; data: string; mimeType: string }
         > = [];
         const nonImageHints: string[] = [];
+        const attachedFileIds: string[] = [];
 
         for (const att of attachments) {
           if (att.type === "image") {
@@ -1243,13 +1397,21 @@ export class HarnessRuntimeService {
             }
             let base64Data = att.data_base64;
             let mimeType = att.mime_type ?? "image/png";
-            if (!base64Data && att.file_id) {
+            let resolvedFilename = att.filename ?? "image";
+            if (att.file_id) {
               const fileRec = await this.repo.getFile(att.file_id);
               if (!fileRec) {
                 throw new DomainError(404, "FILE_NOT_FOUND", `Attachment file not found: ${att.file_id}`);
               }
-              base64Data = fs.readFileSync(fileRec.storage_path).toString("base64");
+              if (!base64Data) {
+                base64Data = fs.readFileSync(fileRec.storage_path).toString("base64");
+              }
               mimeType = fileRec.mime_type;
+              resolvedFilename = att.filename ?? fileRec.filename;
+              attachedFileIds.push(att.file_id);
+              nonImageHints.push(
+                `[Attached image file_id=${att.file_id} filename=${resolvedFilename}]`,
+              );
             }
             if (!base64Data) {
               throw new DomainError(400, "INVALID_ATTACHMENT", "Image attachment requires data_base64 or file_id");
@@ -1267,14 +1429,18 @@ export class HarnessRuntimeService {
               }
               targetName = path.basename(att.filename ?? fileRec.filename);
               fs.copyFileSync(fileRec.storage_path, path.join(inputsDir, targetName));
+              attachedFileIds.push(att.file_id);
+              nonImageHints.push(
+                `[Attached file file_id=${att.file_id} available at /workspace/inputs/${targetName}]`,
+              );
             } else if (att.data_base64) {
               targetName = path.basename(targetName);
               fs.writeFileSync(
                 path.join(inputsDir, targetName),
                 Buffer.from(att.data_base64, "base64"),
               );
+              nonImageHints.push(`[Attached file available at /workspace/inputs/${targetName}]`);
             }
-            nonImageHints.push(`[Attached file available at /workspace/inputs/${targetName}]`);
           }
         }
 
@@ -1293,6 +1459,7 @@ export class HarnessRuntimeService {
             content: textContent,
             mode,
             attachments_count: attachments.length,
+            ...(attachedFileIds.length > 0 ? { file_ids: attachedFileIds } : {}),
           },
           request_id: body.request_id ?? null,
         });
@@ -1597,6 +1764,152 @@ export class HarnessRuntimeService {
     return this.harness.usage(BACKGROUND_CONTEXT);
   }
 
+  // ==================== Family Long-Term Memory API ====================
+
+  async getMemoryOverview() {
+    const today = new Date().toISOString().slice(0, 10);
+    const in30Days = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const [entities, relations, redlines, pendingProposalsCount, upcomingReminders, autoLogs, outbox, graphHealth] =
+      await Promise.all([
+        this.memoryRepo.listEntities(),
+        this.memoryRepo.listRelations({ status: "active" }),
+        this.memoryRepo.listFacts({ status: "active", redline_only: true }),
+        this.memoryRepo.countPendingProposals(),
+        this.memoryRepo.listReminders({ status: "active", due_before: in30Days, limit: 50 }),
+        this.memoryRepo.listAutoLogs({ limit: 30 }),
+        this.memoryRepo.getOutboxStats(),
+        this.memoryClient.health(),
+      ]);
+
+    return {
+      enabled: this.loadedConfig.config.memory.enabled,
+      auto_commit_l0: this.loadedConfig.config.memory.auto_commit_l0,
+      today,
+      entities,
+      relations,
+      redlines,
+      pending_proposals_count: pendingProposalsCount,
+      upcoming_reminders: upcomingReminders,
+      recent_auto_logs: autoLogs,
+      outbox,
+      graph_health: graphHealth,
+    };
+  }
+
+  async resolveMemoryProposal(
+    proposalId: string,
+    input: {
+      decision: "approve" | "edit_approve" | "reject" | "clarify";
+      edited_payload?: Record<string, unknown>;
+      edited_title?: string;
+      edited_summary?: string;
+      target_entity_id?: string | null;
+      resolution_note?: string;
+    },
+  ): Promise<ResolveProposalResult> {
+    const result = await this.memoryRepo.resolveProposal(proposalId, input);
+    if (!result) {
+      throw new DomainError(404, "PROPOSAL_NOT_FOUND", `Memory proposal not found: ${proposalId}`);
+    }
+
+    const session = await this.repo.getSession(result.proposal.session_id);
+    if (session) {
+      await this.projector.emitPersisted(
+        session.id,
+        "memory.proposal_resolved",
+        {
+          proposal_id: result.proposal.id,
+          batch_id: result.proposal.batch_id,
+          status: result.proposal.status,
+          decision: input.decision,
+          applied: result.applied ?? null,
+        },
+        { sourceKey: `mem_prp_res:${result.proposal.id}:${result.proposal.status}` },
+      );
+    }
+
+    if (result.applied && this.memoryClient.isEnabled()) {
+      void this.memoryOutbox.flushOnce().catch(() => {});
+    }
+
+    return result;
+  }
+
+  async batchResolveMemoryProposals(input: {
+    proposal_ids?: string[];
+    batch_id?: string;
+    decision: "approve" | "reject";
+    resolution_note?: string;
+  }): Promise<{ resolved: ResolveProposalResult[]; count: number }> {
+    let ids = input.proposal_ids ?? [];
+    if (ids.length === 0 && input.batch_id) {
+      const batch = await this.memoryRepo.listProposals({
+        batch_id: input.batch_id,
+        status: "pending",
+      });
+      ids = batch.map((p) => p.id);
+    }
+    const resolved: ResolveProposalResult[] = [];
+    for (const id of ids) {
+      const res = await this.resolveMemoryProposal(id, {
+        decision: input.decision,
+        resolution_note: input.resolution_note,
+      });
+      resolved.push(res);
+    }
+    return { resolved, count: resolved.length };
+  }
+
+  async revertMemoryAutoLog(logId: string) {
+    const result = await this.memoryRepo.revertAutoLog(logId);
+    if (!result) {
+      throw new DomainError(404, "AUTO_LOG_NOT_FOUND", `Auto memory log not found: ${logId}`);
+    }
+    const session = await this.repo.getSession(result.log.session_id);
+    if (session) {
+      await this.projector.emitPersisted(
+        session.id,
+        "memory.auto_reverted",
+        {
+          auto_log_id: result.log.id,
+          graphiti_episode_id: result.log.graphiti_episode_id,
+        },
+        { sourceKey: `mem_auto_rev:${result.log.id}` },
+      );
+    }
+    if (result.outbox_id && this.memoryClient.isEnabled()) {
+      void this.memoryOutbox.flushOnce().catch(() => {});
+    }
+    return result.log;
+  }
+
+  async distillSessionMemory(sessionId: string): Promise<DistillResult> {
+    const session = await this.repo.getSession(sessionId);
+    if (!session) {
+      throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
+    }
+    return this.memoryDistiller.distillSession(sessionId, { trigger: "manual", force: true });
+  }
+
+  async exportMemoryMarkdown(entityId: string, format: ExportFormat = "medical_brief") {
+    const exported = await exportMemberMarkdown(this.memoryRepo, entityId, format);
+    if (!exported) {
+      throw new DomainError(404, "ENTITY_NOT_FOUND", `Memory entity not found: ${entityId}`);
+    }
+    return exported;
+  }
+
+  async rebuildMemoryGraph() {
+    if (!this.memoryClient.isEnabled()) {
+      throw new DomainError(400, "MEMORY_DISABLED", "Memory service is disabled");
+    }
+    const [episodes, roster] = await Promise.all([
+      this.memoryRepo.buildRebuildEpisodes(),
+      this.memoryRepo.buildEntityRoster(),
+    ]);
+    return this.memoryClient.rebuild({ episodes, entity_roster: roster });
+  }
+
   // ==================== Maintenance: Backup & Retention ====================
 
   private startDailyBackupAndCleanup(): void {
@@ -1617,15 +1930,44 @@ export class HarnessRuntimeService {
     }
 
     // 2. Online SQLite backup snapshot
+    const dateStamp = new Date().toISOString().slice(0, 10);
     const backupFile = path.join(
       this.loadedConfig.dataDir,
       "backups",
-      `harness-${new Date().toISOString().slice(0, 10)}.sqlite`,
+      `harness-${dateStamp}.sqlite`,
     );
     try {
       await this.sqlite.db.exec(`VACUUM INTO '${backupFile.replace(/'/g, "''")}'`);
     } catch {
       // Fallback if backup file already exists today
+    }
+
+    // 3. Portable Family Memory Ledger JSON snapshot (enables deterministic Graphiti rebuild)
+    try {
+      const [episodes, roster] = await Promise.all([
+        this.memoryRepo.buildRebuildEpisodes(),
+        this.memoryRepo.buildEntityRoster(),
+      ]);
+      const memSnapshotFile = path.join(
+        this.loadedConfig.dataDir,
+        "backups",
+        `family-memory-ledger-${dateStamp}.json`,
+      );
+      fs.writeFileSync(
+        memSnapshotFile,
+        JSON.stringify(
+          {
+            exported_at: new Date().toISOString(),
+            entity_roster: roster,
+            episodes,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+    } catch {
+      // Best-effort JSON snapshot
     }
   }
 
@@ -1634,6 +1976,8 @@ export class HarnessRuntimeService {
       clearInterval(this.backupTimer);
       this.backupTimer = null;
     }
+    this.memoryDistiller?.stopAll();
+    this.memoryOutbox?.stop();
     await this.projector.detachAll();
     await this.sandboxManager.shutdownAll();
     await this.harness.close(BACKGROUND_CONTEXT);

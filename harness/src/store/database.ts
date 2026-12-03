@@ -191,6 +191,192 @@ CREATE TABLE IF NOT EXISTS idempotent_requests (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (session_id, scope, request_id)
 );
+
+-- ==================== Family Long-Term Memory Tables ====================
+
+CREATE TABLE IF NOT EXISTS memory_entities (
+  id TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  canonical_name TEXT NOT NULL,
+  display_label TEXT NOT NULL,
+  domain TEXT NOT NULL DEFAULT 'family_life',
+  core_summary TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_entity_aliases (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  UNIQUE(entity_id, alias),
+  FOREIGN KEY (entity_id) REFERENCES memory_entities(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_aliases_alias ON memory_entity_aliases(alias);
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+  id TEXT PRIMARY KEY,
+  from_entity_id TEXT NOT NULL,
+  relation_type TEXT NOT NULL,
+  to_entity_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  valid_from TEXT,
+  valid_until TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  source_episode_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (from_entity_id) REFERENCES memory_entities(id),
+  FOREIGN KEY (to_entity_id) REFERENCES memory_entities(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_rel_from ON memory_relations(from_entity_id, status);
+CREATE INDEX IF NOT EXISTS idx_mem_rel_to ON memory_relations(to_entity_id, status);
+
+CREATE TABLE IF NOT EXISTS memory_facts (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  category TEXT NOT NULL,
+  fact_key TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  is_redline INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  superseded_by TEXT,
+  valid_from TEXT,
+  valid_until TEXT,
+  source_session_id TEXT,
+  source_file_ids_json TEXT NOT NULL DEFAULT '[]',
+  graphiti_episode_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (entity_id) REFERENCES memory_entities(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_facts_entity_status ON memory_facts(entity_id, status, is_redline);
+CREATE INDEX IF NOT EXISTS idx_mem_facts_key ON memory_facts(entity_id, fact_key, status);
+
+CREATE TABLE IF NOT EXISTS memory_episodes (
+  id TEXT PRIMARY KEY,
+  domain TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  participant_ids_json TEXT NOT NULL DEFAULT '[]',
+  file_ids_json TEXT NOT NULL DEFAULT '[]',
+  source_session_id TEXT,
+  graphiti_episode_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_episodes_time ON memory_episodes(domain, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_metrics (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  metric_key TEXT NOT NULL,
+  metric_label TEXT NOT NULL,
+  value_num REAL NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  ref_low REAL,
+  ref_high REAL,
+  abnormal_flag TEXT,
+  measured_at TEXT NOT NULL,
+  episode_id TEXT,
+  file_id TEXT,
+  notes TEXT,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (entity_id) REFERENCES memory_entities(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_metrics_series ON memory_metrics(entity_id, metric_key, measured_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_reminders (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT,
+  domain TEXT NOT NULL,
+  title TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  due_at TEXT NOT NULL,
+  recurrence_rule TEXT,
+  advance_notice_days INTEGER NOT NULL DEFAULT 7,
+  status TEXT NOT NULL DEFAULT 'active',
+  source_episode_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_reminders_due ON memory_reminders(status, due_at ASC);
+
+CREATE TABLE IF NOT EXISTS memory_proposals (
+  id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  source_entry_range_json TEXT NOT NULL DEFAULT '{}',
+  kind TEXT NOT NULL,
+  action TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  risk_level TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  target_entity_id TEXT,
+  existing_snapshot_json TEXT,
+  proposed_payload_json TEXT NOT NULL,
+  clarification_question TEXT,
+  confidence REAL NOT NULL DEFAULT 0.8,
+  status TEXT NOT NULL DEFAULT 'pending',
+  resolution_note TEXT,
+  resolved_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_proposals_status ON memory_proposals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_proposals_session ON memory_proposals(session_id, batch_id);
+
+CREATE TABLE IF NOT EXISTS memory_auto_logs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  graphiti_episode_id TEXT,
+  status TEXT NOT NULL DEFAULT 'committed',
+  created_at INTEGER NOT NULL,
+  reverted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_auto_logs_session ON memory_auto_logs(session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_distillation_cursors (
+  session_id TEXT PRIMARY KEY,
+  last_entry_id INTEGER NOT NULL DEFAULT 0,
+  last_distilled_at INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS memory_sync_outbox (
+  id TEXT PRIMARY KEY,
+  op_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  synced_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_outbox_pending ON memory_sync_outbox(status, next_retry_at ASC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  ref_type,
+  ref_id,
+  domain,
+  title,
+  body,
+  tokenize = 'unicode61'
+);
 `;
 
 /**

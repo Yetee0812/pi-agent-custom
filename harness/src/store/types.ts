@@ -263,6 +263,10 @@ export type PersistedEventType =
   | "agent.custom_tool_use"
   | "agent.tool_confirmation_required"
   | "sandbox.status_changed"
+  | "memory.proposals_created"
+  | "memory.proposal_resolved"
+  | "memory.auto_saved"
+  | "memory.auto_reverted"
   | "span.start"
   | "span.end";
 
@@ -271,7 +275,8 @@ export type EphemeralEventType =
   | "agent.thinking_delta"
   | "agent.message_snapshot"
   | "agent.tool_output_delta"
-  | "session.compaction_status";
+  | "session.compaction_status"
+  | "memory.distillation_status";
 
 export interface PersistedEventRecord {
   id: string;
@@ -326,4 +331,229 @@ export interface VaultCredentialRecord {
 export interface PageResult<T> {
   items: T[];
   next_cursor: string | null;
+}
+
+// ==================== Family Long-Term Memory Types ====================
+
+export type MemoryDomain = "health" | "family_life" | "schedule" | "assets" | "kids" | "home" | (string & {});
+export type MemoryEntityType = "person" | "pet" | "asset" | "device" | "place" | "org";
+export type MemoryFactStatus = "active" | "superseded" | "retracted";
+export type MemoryReminderStatus = "active" | "done" | "snoozed" | "cancelled";
+export type MemoryProposalKind = "entity" | "relation" | "fact" | "episode" | "metric" | "reminder";
+export type MemoryProposalAction = "create" | "update" | "supersede" | "retract";
+export type MemoryProposalRiskLevel = "L1_high" | "L1_conflict" | "L1_ambiguous";
+export type MemoryProposalStatus =
+  | "pending"
+  | "approved"
+  | "edited_approved"
+  | "rejected"
+  | "clarifying";
+export type MemoryOutboxOpType = "upsert_episode" | "delete_episode" | "sync_entity";
+export type MemoryOutboxStatus = "pending" | "synced" | "failed";
+
+export interface MemoryEntityAliasRecord {
+  id: string;
+  entity_id: string;
+  alias: string;
+  is_primary: boolean;
+  created_at: number;
+}
+
+export interface MemoryEntityRecord {
+  id: string;
+  entity_type: MemoryEntityType;
+  canonical_name: string;
+  display_label: string;
+  domain: MemoryDomain;
+  core_summary: string;
+  meta: Record<string, unknown>;
+  archived: boolean;
+  aliases: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryRelationRecord {
+  id: string;
+  from_entity_id: string;
+  relation_type: string;
+  to_entity_id: string;
+  status: "active" | "ended";
+  valid_from: string | null;
+  valid_until: string | null;
+  meta: Record<string, unknown>;
+  source_episode_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryFactRecord {
+  id: string;
+  entity_id: string;
+  domain: MemoryDomain;
+  category: string;
+  fact_key: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  is_redline: boolean;
+  status: MemoryFactStatus;
+  superseded_by: string | null;
+  valid_from: string | null;
+  valid_until: string | null;
+  source_session_id: string | null;
+  source_file_ids: string[];
+  graphiti_episode_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryEpisodeRecord {
+  id: string;
+  domain: MemoryDomain;
+  event_type: string;
+  title: string;
+  occurred_at: string;
+  summary: string;
+  detail: Record<string, unknown>;
+  participant_ids: string[];
+  file_ids: string[];
+  source_session_id: string | null;
+  graphiti_episode_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryMetricRecord {
+  id: string;
+  entity_id: string;
+  domain: MemoryDomain;
+  metric_key: string;
+  metric_label: string;
+  value_num: number;
+  unit: string;
+  ref_low: number | null;
+  ref_high: number | null;
+  abnormal_flag: "high" | "low" | "critical" | null;
+  measured_at: string;
+  episode_id: string | null;
+  file_id: string | null;
+  notes: string | null;
+  created_at: number;
+}
+
+export interface MemoryMetricSeriesResult {
+  entity_id: string;
+  metric_key: string;
+  metric_label: string;
+  unit: string;
+  ref_low: number | null;
+  ref_high: number | null;
+  count: number;
+  latest: MemoryMetricRecord | null;
+  min: number | null;
+  max: number | null;
+  avg: number | null;
+  abnormal_count: number;
+  points: MemoryMetricRecord[];
+}
+
+export interface MemoryReminderRecord {
+  id: string;
+  entity_id: string | null;
+  domain: MemoryDomain;
+  title: string;
+  notes: string;
+  due_at: string;
+  recurrence_rule: string | null;
+  advance_notice_days: number;
+  status: MemoryReminderStatus;
+  source_episode_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryProposalRecord {
+  id: string;
+  batch_id: string;
+  session_id: string;
+  source_entry_range: Record<string, unknown>;
+  kind: MemoryProposalKind;
+  action: MemoryProposalAction;
+  domain: MemoryDomain;
+  risk_level: MemoryProposalRiskLevel;
+  title: string;
+  summary: string;
+  target_entity_id: string | null;
+  existing_snapshot: Record<string, unknown> | null;
+  proposed_payload: Record<string, unknown>;
+  clarification_question: string | null;
+  confidence: number;
+  status: MemoryProposalStatus;
+  resolution_note: string | null;
+  resolved_at: number | null;
+  created_at: number;
+}
+
+export interface MemoryAutoLogRecord {
+  id: string;
+  session_id: string;
+  summary: string;
+  domain: MemoryDomain;
+  graphiti_episode_id: string | null;
+  status: "committed" | "reverted";
+  created_at: number;
+  reverted_at: number | null;
+}
+
+export interface MemoryDistillationCursorRecord {
+  session_id: string;
+  last_entry_id: number;
+  last_distilled_at: number;
+  status: "idle" | "running" | "failed";
+  last_error: string | null;
+}
+
+export interface MemorySyncOutboxRecord {
+  id: string;
+  op_type: MemoryOutboxOpType;
+  payload: Record<string, unknown>;
+  status: MemoryOutboxStatus;
+  attempts: number;
+  next_retry_at: number;
+  last_error: string | null;
+  created_at: number;
+  synced_at: number | null;
+}
+
+export interface MemoryFtsMatch {
+  ref_type: "entity" | "fact" | "episode" | "reminder";
+  ref_id: string;
+  domain: string;
+  title: string;
+  body: string;
+  rank: number;
+}
+
+export interface MemoryMemberDossier {
+  entity: MemoryEntityRecord;
+  relations: Array<
+    MemoryRelationRecord & {
+      other_entity_id: string;
+      other_canonical_name: string;
+      other_display_label: string;
+      direction: "outgoing" | "incoming";
+    }
+  >;
+  active_facts: MemoryFactRecord[];
+  historical_facts: MemoryFactRecord[];
+  family_medical_history: Array<{
+    relative_entity_id: string;
+    relative_name: string;
+    relation_type: string;
+    fact: MemoryFactRecord;
+  }>;
+  recent_episodes: MemoryEpisodeRecord[];
+  latest_metrics: MemoryMetricRecord[];
+  active_reminders: MemoryReminderRecord[];
+  linked_file_ids: string[];
 }

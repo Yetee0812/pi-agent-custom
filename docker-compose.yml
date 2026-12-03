@@ -3,18 +3,8 @@ services:
     image: falkordb/falkordb:latest
     container_name: local-agent-falkordb
     restart: unless-stopped
-    command:
-      - redis-server
-      - --loadmodule
-      - /var/lib/falkordb/bin/falkordb.so
-      - --appendonly
-      - "yes"
-      - --save
-      - "60"
-      - "1"
-      - --requirepass
-      - "${FALKORDB_PASSWORD:-family_local_dev}"
     environment:
+      - REDIS_ARGS=--appendonly yes --save 60 1 --requirepass ${FALKORDB_PASSWORD:-family_local_dev}
       - REDISCLI_AUTH=${FALKORDB_PASSWORD:-family_local_dev}
     volumes:
       - ./data/falkordb:/data

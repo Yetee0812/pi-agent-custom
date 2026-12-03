@@ -55,6 +55,7 @@ export interface CoreHooksContext {
     usage: Usage;
     durationMs: number;
   }): Promise<void>;
+  beforeCompactDistill?(sessionId: string): Promise<void>;
 }
 
 const DEFAULT_CONFIRMATION_TIMEOUT_MS = 5 * 60 * 1000;
@@ -244,6 +245,7 @@ export function createCoreHooksExtension(ctx: CoreHooksContext): Extension {
               modelRouter: ctx.modelRouter,
               resolveSessionByConversation: async (convId) =>
                 (await ctx.resolveSessionByConversation(convId))?.session,
+              beforeCompactDistill: ctx.beforeCompactDistill,
               onSummaryUsage: ctx.onSummaryUsage,
             }),
           ]

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, Box, FileText, Hammer, Plus, RefreshCw, X } from "lucide-react";
+import { Archive, ArchiveRestore, Box, FileText, Hammer, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { EnvironmentRecord } from "../api/types";
@@ -33,6 +33,8 @@ export function EnvironmentsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingEnv, setEditingEnv] = useState<EnvironmentRecord | null>(null);
   const [logsModal, setLogsModal] = useState<{ envId: string; buildId: string } | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   // Form fields
   const [name, setName] = useState("");
@@ -64,8 +66,8 @@ export function EnvironmentsPage() {
   }, [modalOpen, logsModal]);
 
   const envsQ = useQuery({
-    queryKey: ["environments"],
-    queryFn: () => api.listEnvironments(false),
+    queryKey: ["environments", showArchived],
+    queryFn: () => api.listEnvironments(showArchived),
   });
 
   const logsQ = useQuery({
@@ -161,7 +163,29 @@ export function EnvironmentsPage() {
 
   const archiveMut = useMutation({
     mutationFn: (envId: string) => api.archiveEnvironment(envId),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["environments"] }),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["environments"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "归档失败"),
+  });
+
+  const unarchiveMut = useMutation({
+    mutationFn: (envId: string) => api.unarchiveEnvironment(envId),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["environments"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "恢复失败"),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (envId: string) => api.deleteEnvironment(envId),
+    onSuccess: () => {
+      setActionErr(null);
+      void qc.invalidateQueries({ queryKey: ["environments"] });
+    },
+    onError: (err) => setActionErr(err instanceof Error ? err.message : "删除失败"),
   });
 
   const items = envsQ.data?.items ?? [];
@@ -177,6 +201,15 @@ export function EnvironmentsPage() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#475569] select-none hover:bg-[#F8FAFC]">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[#CBD4E1] text-[#1D4ED8]"
+              />
+              显示已归档
+            </label>
             <button
               type="button"
               title="刷新列表"
@@ -195,6 +228,19 @@ export function EnvironmentsPage() {
             </button>
           </div>
         </div>
+
+        {actionErr && (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-2.5 text-xs text-[#BE123C]">
+            <span>{actionErr}</span>
+            <button
+              type="button"
+              onClick={() => setActionErr(null)}
+              className="rounded p-0.5 hover:bg-[#FFE4E6]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {items.length === 0 ? (
           <div className="rounded-lg border border-dashed border-[#CBD4E1] bg-[#FFFFFF] p-10 text-left">
@@ -238,6 +284,11 @@ export function EnvironmentsPage() {
                             <span className="rounded bg-[#EEF2F6] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#475569]">
                               v{env.latest_version}
                             </span>
+                            {env.archived && (
+                              <span className="rounded bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#92400E]">
+                                已归档
+                              </span>
+                            )}
                           </div>
                           <div className="font-mono text-[11px] text-[#8892A2]">{env.id}</div>
                         </div>
@@ -294,22 +345,36 @@ export function EnvironmentsPage() {
                   </div>
 
                   <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#EDF1F5] pt-3">
-                    <button
-                      type="button"
-                      onClick={() => openNewVersion(env)}
-                      className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
-                    >
-                      发布新版本
-                    </button>
-                    <button
-                      type="button"
-                      disabled={buildMut.isPending}
-                      onClick={() => buildMut.mutate(env.id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#BAE6FD] bg-[#F0F9FF] px-2.5 py-1 text-xs font-medium text-[#0369A1] transition hover:bg-[#E0F2FE] disabled:opacity-50"
-                    >
-                      <Hammer className="h-3 w-3" />
-                      预构建镜像
-                    </button>
+                    {!env.archived ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openNewVersion(env)}
+                          className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
+                        >
+                          发布新版本
+                        </button>
+                        <button
+                          type="button"
+                          disabled={buildMut.isPending}
+                          onClick={() => buildMut.mutate(env.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[#BAE6FD] bg-[#F0F9FF] px-2.5 py-1 text-xs font-medium text-[#0369A1] transition hover:bg-[#E0F2FE] disabled:opacity-50"
+                        >
+                          <Hammer className="h-3 w-3" />
+                          预构建镜像
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={unarchiveMut.isPending}
+                        onClick={() => unarchiveMut.mutate(env.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-1 text-xs font-medium text-[#065F46] transition hover:bg-[#D1FAE5]"
+                      >
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                        恢复启用
+                      </button>
+                    )}
                     {cur?.last_build_id && (
                       <button
                         type="button"
@@ -320,14 +385,32 @@ export function EnvironmentsPage() {
                         构建日志
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => archiveMut.mutate(env.id)}
-                      className="ml-auto rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
-                      title="归档模板"
-                    >
-                      <Archive className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="ml-auto flex items-center gap-1">
+                      {!env.archived && (
+                        <button
+                          type="button"
+                          disabled={archiveMut.isPending}
+                          onClick={() => archiveMut.mutate(env.id)}
+                          className="rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FEF3C7] hover:text-[#92400E]"
+                          title="归档模板（隐藏并停用新建，不影响历史会话，可恢复）"
+                        >
+                          <Archive className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={deleteMut.isPending}
+                        onClick={() => {
+                          if (window.confirm(`确定彻底删除沙箱模板「${env.name}」及其所有版本记录吗？此操作不可恢复。`)) {
+                            deleteMut.mutate(env.id);
+                          }
+                        }}
+                        className="rounded-md p-1.5 text-[#8892A2] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
+                        title="彻底删除模板"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               );

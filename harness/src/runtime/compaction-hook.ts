@@ -62,6 +62,7 @@ export interface CompactionHookContext {
   compactionConfig: CompactionConfig;
   modelRouter: ModelTierRouter;
   resolveSessionByConversation(conversationId: string): Promise<SessionRecord | undefined>;
+  beforeCompactDistill?(sessionId: string): Promise<void>;
   onSummaryUsage?(info: {
     sessionId: string;
     conversationId: string;
@@ -219,6 +220,13 @@ export function createCompactionHook(ctx: CompactionHookContext): HookRegistrati
     beforeCompact: async (compaction, api, context) => {
       const session = await ctx.resolveSessionByConversation(String(api.conversationId));
       if (!session) return undefined;
+
+      // Best-effort incremental long-term memory distillation before messages are compacted away
+      if (ctx.beforeCompactDistill) {
+        await ctx.beforeCompactDistill(session.id).catch((err) => {
+          console.warn(`[compaction-hook] beforeCompactDistill failed for ${session.id}:`, err);
+        });
+      }
 
       const cfg = ctx.compactionConfig;
       const artifacts = listSessionArtifacts(session.workspace_dir);
