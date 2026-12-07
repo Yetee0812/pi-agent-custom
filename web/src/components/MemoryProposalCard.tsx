@@ -84,12 +84,36 @@ function extractProposalFileIds(p: MemoryProposalRecord): string[] {
   return [...out];
 }
 
+const ORIGIN_META: Record<string, { label: string; badgeClass: string }> = {
+  agent: {
+    label: "Agent 主动提议",
+    badgeClass: "bg-[#EEF3FC] text-[#1D4ED8]",
+  },
+  tool: {
+    label: "Agent 主动提议",
+    badgeClass: "bg-[#EEF3FC] text-[#1D4ED8]",
+  },
+  scribe: {
+    label: "Scribe 收尾",
+    badgeClass: "bg-[#ECFDF5] text-[#0F766E]",
+  },
+  distiller: {
+    label: "Scribe 收尾",
+    badgeClass: "bg-[#ECFDF5] text-[#0F766E]",
+  },
+  dreaming: {
+    label: "Dreaming 洞察",
+    badgeClass: "bg-[#F5F3FF] text-[#6D28D9]",
+  },
+};
+
 export interface MemoryProposalCardProps {
   batchId: string;
   source?: string;
   proposals: MemoryProposalRecord[];
   entities?: MemoryEntityRecord[];
   resolvedStatuses?: Record<string, string>;
+  existingSessionIds?: Set<string>;
   onResolved?: () => void;
 }
 
@@ -99,6 +123,7 @@ export function MemoryProposalCard({
   proposals,
   entities = [],
   resolvedStatuses = {},
+  existingSessionIds,
   onResolved,
 }: MemoryProposalCardProps) {
   const qc = useQueryClient();
@@ -200,7 +225,7 @@ export function MemoryProposalCard({
       .filter(Boolean);
     const draft = questions.join("\n");
     const firstSession = items[0]?.session_id;
-    if (firstSession) {
+    if (firstSession && (!existingSessionIds || existingSessionIds.has(firstSession))) {
       setActiveSessionId(firstSession);
     }
     setPendingClarificationDraft(draft);
@@ -265,30 +290,50 @@ export function MemoryProposalCard({
       className="my-3 overflow-hidden rounded-xl border border-[#D4DCE6] bg-[#FFFFFF] shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
     >
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EDF1F5] bg-[#F8FAFC] px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${topRiskMeta.badgeClass}`}
-          >
-            <TopRiskIcon className="h-3 w-3" />
-            {topRiskMeta.label}
-          </span>
-          <span className="text-xs font-semibold text-[#141923]">
-            待确认家庭长期记忆（{proposals.length} 条）
-          </span>
-          {source && (
-            <span className="rounded bg-[#E5EAF0] px-1.5 py-0.5 text-[10px] font-medium text-[#5C6676]">
-              {source === "distiller" ? "回合自动蒸馏" : "Agent 主动提议"}
-            </span>
-          )}
-        </div>
-        {pendingProposals.length === 0 && (
-          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0F766E]">
-            <CheckCheck className="h-3.5 w-3.5" />
-            本批次已处理完毕
-          </span>
-        )}
-      </div>
+      {(() => {
+        const batchOrigin = proposals[0]?.origin ?? source ?? "agent";
+        const originMeta = ORIGIN_META[batchOrigin] ?? ORIGIN_META.agent!;
+        const firstSid = proposals[0]?.session_id ?? "";
+        const isDeletedSession =
+          Boolean(firstSid) && Boolean(existingSessionIds) && !existingSessionIds!.has(firstSid);
+        const isGlobalDreaming = !firstSid && batchOrigin === "dreaming";
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EDF1F5] bg-[#F8FAFC] px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${topRiskMeta.badgeClass}`}
+              >
+                <TopRiskIcon className="h-3 w-3" />
+                {topRiskMeta.label}
+              </span>
+              <span className="text-xs font-semibold text-[#141923]">
+                待确认家庭长期记忆（{proposals.length} 条）
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${originMeta.badgeClass}`}
+              >
+                {originMeta.label}
+              </span>
+              {isDeletedSession && (
+                <span className="rounded bg-[#F1F5F9] px-1.5 py-0.5 text-[10px] font-medium text-[#64748B]">
+                  来自已删除会话
+                </span>
+              )}
+              {isGlobalDreaming && (
+                <span className="rounded bg-[#F5F3FF] px-1.5 py-0.5 text-[10px] font-medium text-[#7C3AED]">
+                  跨会话全局洞察
+                </span>
+              )}
+            </div>
+            {pendingProposals.length === 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0F766E]">
+                <CheckCheck className="h-3.5 w-3.5" />
+                本批次已处理完毕
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {errorMsg && (
         <div className="border-b border-[#FECDD3] bg-[#FFF1F2] px-3.5 py-2 text-xs text-[#BE123C]">
@@ -333,6 +378,13 @@ export function MemoryProposalCard({
                     {memberLabel && (
                       <span className="rounded bg-[#ECFDF5] px-1.5 py-0.5 text-[10px] font-medium text-[#065F46]">
                         成员：{memberLabel}
+                      </span>
+                    )}
+                    {p.origin && ORIGIN_META[p.origin] && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${ORIGIN_META[p.origin]!.badgeClass}`}
+                      >
+                        {ORIGIN_META[p.origin]!.label}
                       </span>
                     )}
                     <span

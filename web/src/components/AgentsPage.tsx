@@ -4,6 +4,28 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { AgentRecord, ModelTier } from "../api/types";
 
+const MEMORY_BUILTIN_TOOLS = [
+  "memory_recall",
+  "memory_member_dossier",
+  "memory_metrics_query",
+  "memory_reminders_list",
+  "memory_remember",
+  "memory_propose",
+  "memory_export_markdown",
+];
+
+const DEFAULT_BUILTIN_TOOLS = [
+  "bash",
+  "read",
+  "write",
+  "edit",
+  "grep",
+  "glob",
+  "list_dir",
+  "todo_write",
+  ...MEMORY_BUILTIN_TOOLS,
+];
+
 const ALL_BUILTIN_TOOLS = [
   "bash",
   "read",
@@ -15,12 +37,7 @@ const ALL_BUILTIN_TOOLS = [
   "todo_write",
   "web_search",
   "web_fetch",
-  "memory_recall",
-  "memory_member_dossier",
-  "memory_metrics_query",
-  "memory_reminders_list",
-  "memory_propose",
-  "memory_export_markdown",
+  ...MEMORY_BUILTIN_TOOLS,
 ];
 
 const INPUT_CLS =
@@ -37,16 +54,7 @@ export function AgentsPage() {
   const [modelTier, setModelTier] = useState<ModelTier>("pro");
   const [modelRef, setModelRef] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
-  const [selectedTools, setSelectedTools] = useState<string[]>([
-    "bash",
-    "read",
-    "write",
-    "edit",
-    "grep",
-    "glob",
-    "list_dir",
-    "todo_write",
-  ]);
+  const [selectedTools, setSelectedTools] = useState<string[]>([...DEFAULT_BUILTIN_TOOLS]);
   const [webSearchProvider, setWebSearchProvider] = useState("");
   const [confirmToolsText, setConfirmToolsText] = useState("");
   const [customToolsJson, setCustomToolsJson] = useState("[]");
@@ -79,7 +87,7 @@ export function AgentsPage() {
     setModelTier("pro");
     setModelRef("");
     setSystemPrompt("You are a concise, reliable engineering assistant.");
-    setSelectedTools(["bash", "read", "write", "edit", "grep", "glob", "list_dir", "todo_write"]);
+    setSelectedTools([...DEFAULT_BUILTIN_TOOLS]);
     setWebSearchProvider(providersQ.data?.web_search.default_provider ?? "");
     setConfirmToolsText("");
     setCustomToolsJson("[]");

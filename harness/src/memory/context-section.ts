@@ -12,8 +12,18 @@ export const MEMORY_TOOL_NAMES = [
   "memory_member_dossier",
   "memory_metrics_query",
   "memory_reminders_list",
+  "memory_remember",
   "memory_propose",
   "memory_export_markdown",
+] as const;
+
+export const SCRIBE_TOOL_NAMES = [
+  "memory_recall",
+  "memory_member_dossier",
+  "memory_metrics_query",
+  "memory_reminders_list",
+  "memory_remember",
+  "memory_propose",
 ] as const;
 
 export interface FamilyContextSnapshotData {
@@ -44,10 +54,11 @@ export function formatFamilyContextText(
   if (entities.length === 0 && redlines.length === 0 && upcomingReminders.length === 0) {
     return [
       "Family Long-Term Memory is active (no family members recorded yet).",
-      "Memory Protocol (IMPORTANT):",
-      "- The Family Long-Term Memory system (`memory_*` tools) is the authoritative persistent store across sessions—do NOT save family health dossiers, medical records, policies, or reminders only as ad-hoc files in `/workspace` unless the user explicitly asks to create/export a workspace file.",
-      "- Before answering questions about family health, members, assets, kids, or home history, call `memory_recall` / `memory_member_dossier` / `memory_metrics_query` / `memory_reminders_list`.",
-      "- Whenever the user asks to record or shares family members, medical reports, allergies, diagnoses, medications, lab metrics, policies/documents, or reminders, IMMEDIATELY call `memory_propose` in the same turn so the user sees the confirmation card.",
+      "Memory Protocol (IMPORTANT — Primary Agent Direct-Write Responsibility):",
+      "- The Family Long-Term Memory system (`memory_*` tools) is the authoritative cross-session persistent store. NEVER substitute ad-hoc `/workspace` files for long-term memory unless the user explicitly asks to write/export a file.",
+      "- Before answering questions about family health, members, assets, kids, or home history, query `memory_recall`, `memory_member_dossier`, `memory_metrics_query`, or `memory_reminders_list`.",
+      "- Daily preferences, hobbies, casual kids/home notes (L0): call `memory_remember` directly in this turn (domains: `family_life` | `kids` | `home`).",
+      "- Medical reports/visits, allergies, diagnoses, medications, lab metrics, policies/documents/IDs, kids' growth milestones, member/relation edits, and reminders (L1): IMMEDIATELY call `memory_propose` in the same turn (attach any `file_id` from uploaded images/PDFs; mask ID/bank/policy numbers to last 4 digits only) so the user sees the confirmation card.",
     ].join("\n");
   }
 
@@ -116,11 +127,12 @@ export function formatFamilyContextText(
   // 4. Concise tool-use protocol
   lines.push(
     "",
-    "Memory Protocol (IMPORTANT):",
-    "- The Family Long-Term Memory system (`memory_*` tools) is the authoritative cross-session store; do NOT substitute `/workspace` markdown/CSV files for long-term memory unless the user explicitly asks to write/export files.",
+    "Memory Protocol (IMPORTANT — Primary Agent Direct-Write Responsibility):",
+    "- The Family Long-Term Memory system (`memory_*` tools) is the authoritative cross-session store; NEVER substitute `/workspace` markdown/CSV files for long-term memory unless the user explicitly asks to write/export files.",
     "- Always query `memory_recall`, `memory_member_dossier`, `memory_metrics_query`, or `memory_reminders_list` before answering questions about family medical history, medications, lab trends, policies/documents, kids' milestones, or home devices.",
     "- Never store full ID/bank/policy numbers in plain text; keep only last 4 digits and link original `file_id`.",
-    "- Whenever the user asks to record or shares structured health/assets/kids/home/schedule records (reports, metrics, medications, allergies, policies, reminders), IMMEDIATELY call `memory_propose` in this turn so the confirmation card appears.",
+    "- Daily preferences, hobbies, or casual kids/home trivia (L0): call `memory_remember` directly in this turn (domains: `family_life` | `kids` | `home`).",
+    "- Medical visits/reports, lab metrics, medications, allergies, policies/assets, kids' growth data, member edits, and reminders (L1): IMMEDIATELY call `memory_propose` in this turn (preserve any uploaded `file_id`) so the confirmation card appears.",
   );
 
   const fullText = lines.join("\n");

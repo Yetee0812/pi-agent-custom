@@ -5,6 +5,8 @@ import {
   AgentDoc,
   CompactionTask,
   hook,
+  type EntryId,
+  type EntryRecord,
   type HookRegistration,
 } from "@earendil-works/pi-durable";
 import type { CompactionConfig } from "../config/schema.js";
@@ -58,11 +60,18 @@ export interface ArtifactSummaryEntry {
   sizeBytes: number;
 }
 
+export interface BeforeCompactEnqueueInfo {
+  sessionId: string;
+  conversationId: string;
+  maxCompactedEntryId: number;
+  firstKeptEntryId: number;
+}
+
 export interface CompactionHookContext {
   compactionConfig: CompactionConfig;
   modelRouter: ModelTierRouter;
   resolveSessionByConversation(conversationId: string): Promise<SessionRecord | undefined>;
-  beforeCompactDistill?(sessionId: string): Promise<void>;
+  onBeforeCompactEnqueue?(info: BeforeCompactEnqueueInfo): Promise<void>;
   onSummaryUsage?(info: {
     sessionId: string;
     conversationId: string;
@@ -70,6 +79,31 @@ export interface CompactionHookContext {
     usage: Usage;
     durationMs: number;
   }): Promise<void>;
+}
+
+/**
+ * Computes the highest real EntryId strictly inside the compacted slice (`< firstKept`),
+ * filtering out any leading previous-compaction head marker so the scribe cursor never
+ * leaks into the uncompacted active tail.
+ */
+export function resolveMaxCompactedEntryId(
+  entries: readonly EntryRecord[],
+  firstKept: EntryId,
+): number {
+  const firstKeptNum = Number(firstKept);
+  let maxId = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    // Skip leading prior compaction head marker
+    if (i === 0 && (entry.kind === "pi.compaction" || entry.head !== undefined)) {
+      continue;
+    }
+    const eid = Number(entry.id);
+    if (Number.isFinite(eid) && eid < firstKeptNum && eid > maxId) {
+      maxId = eid;
+    }
+  }
+  return maxId;
 }
 
 /**
@@ -221,11 +255,24 @@ export function createCompactionHook(ctx: CompactionHookContext): HookRegistrati
       const session = await ctx.resolveSessionByConversation(String(api.conversationId));
       if (!session) return undefined;
 
-      // Best-effort incremental long-term memory distillation before messages are compacted away
-      if (ctx.beforeCompactDistill) {
-        await ctx.beforeCompactDistill(session.id).catch((err) => {
-          console.warn(`[compaction-hook] beforeCompactDistill failed for ${session.id}:`, err);
-        });
+      // Branch 2 (non-blocking, <10ms): durably enqueue compacted range [cursor+1 .. maxCompactedEntryId] to memory_scribe_jobs
+      if (ctx.onBeforeCompactEnqueue) {
+        const maxCompactedEntryId = resolveMaxCompactedEntryId(
+          compaction.entries,
+          compaction.firstKept,
+        );
+        if (maxCompactedEntryId > 0) {
+          await ctx
+            .onBeforeCompactEnqueue({
+              sessionId: session.id,
+              conversationId: String(api.conversationId),
+              maxCompactedEntryId,
+              firstKeptEntryId: Number(compaction.firstKept),
+            })
+            .catch((err) => {
+              console.warn(`[compaction-hook] onBeforeCompactEnqueue failed for ${session.id}:`, err);
+            });
+        }
       }
 
       const cfg = ctx.compactionConfig;

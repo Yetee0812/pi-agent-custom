@@ -7,11 +7,17 @@ import { MemoryServiceClient } from "../../src/memory/client.js";
 import {
   formatFamilyContextText,
   loadFamilyContextSnapshot,
+  MEMORY_TOOL_NAMES,
 } from "../../src/memory/context-section.js";
 import { exportMemberMarkdown } from "../../src/memory/exporter.js";
 import { MemorySyncOutboxWorker } from "../../src/memory/outbox.js";
+import { resolveMaxCompactedEntryId } from "../../src/runtime/compaction-hook.js";
 import { openSharedSqlite } from "../../src/store/database.js";
-import { MemoryRepository } from "../../src/store/memory-repository.js";
+import {
+  computeProposalFingerprint,
+  MemoryRepository,
+} from "../../src/store/memory-repository.js";
+import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -286,5 +292,252 @@ describe("Family Long-Term Memory Unit Tests", () => {
     expect(exported!.filename).toContain("张建国-medical-brief-2026-12-03.md");
     expect(exported!.markdown).toContain("## 2. 过敏史（高危红线）");
     expect(exported!.markdown).toContain("青霉素过敏");
+  });
+
+  it("maps legacy v1 memory config keys smoothly and exports all 7 memory tools", () => {
+    expect(MEMORY_TOOL_NAMES).toHaveLength(7);
+    expect(MEMORY_TOOL_NAMES).toContain("memory_remember");
+
+    const parsed = MemoryConfigSchema.parse({
+      enabled: true,
+      auto_distill_on_idle: true,
+      distill_debounce_ms: 5000,
+      auto_distill_before_compact: false,
+      distill_model_tier: "pro",
+      distill_model_ref: "custom/lite-model",
+    });
+    expect(parsed.scribe_on_compact).toBe(false);
+    expect(parsed.scribe_model_tier).toBe("pro");
+    expect(parsed.scribe_model_ref).toBe("custom/lite-model");
+    expect(parsed.dreaming_enabled).toBe(true);
+    expect(parsed.dreaming_hour_local).toBe(3);
+    expect(parsed.rejected_cooldown_days).toBe(90);
+  });
+
+  it("deduplicates proposals by fingerprint across pending and rejected cooldown, and enforces idempotency_key", async () => {
+    const repo = await createTestRepo();
+    const father = await repo.createEntity({
+      id: "ent_father",
+      entity_type: "person",
+      canonical_name: "张建国",
+      display_label: "爸爸",
+    });
+
+    // 1. First proposal created
+    const first = await repo.createProposalBatch(
+      "ses_1",
+      [
+        {
+          kind: "fact",
+          action: "create",
+          domain: "health",
+          risk_level: "L1_high",
+          title: "降压药调整",
+          summary: "氨氯地平 10mg 每日一次",
+          target_entity_id: father.id,
+          proposed_payload: { fact_key: "med:amlodipine", dosage: "10mg" },
+          idempotency_key: "propose:call_1:0",
+        },
+      ],
+      { origin: "agent", rejectedCooldownDays: 90 },
+    );
+    expect(first.proposals).toHaveLength(1);
+    expect(first.proposals[0]!.origin).toBe("agent");
+    expect(first.proposals[0]!.fingerprint).toBeTruthy();
+
+    // 2. Replay with same idempotency_key -> intercepted
+    const replay = await repo.createProposalBatch(
+      "ses_1",
+      [
+        {
+          kind: "fact",
+          action: "create",
+          domain: "health",
+          risk_level: "L1_high",
+          title: "降压药调整",
+          summary: "氨氯地平 10mg 每日一次",
+          target_entity_id: father.id,
+          proposed_payload: { fact_key: "med:amlodipine", dosage: "10mg" },
+          idempotency_key: "propose:call_1:0",
+        },
+      ],
+      { origin: "agent" },
+    );
+    expect(replay.proposals).toHaveLength(0);
+    expect(replay.skipped_duplicates).toHaveLength(1);
+    expect(replay.skipped_duplicates[0]!.reason).toBe("idempotency");
+
+    // 3. Different tool call but semantically identical while still pending -> intercepted
+    const dupPending = await repo.createProposalBatch(
+      "ses_2",
+      [
+        {
+          kind: "fact",
+          action: "create",
+          domain: "health",
+          risk_level: "L1_high",
+          title: "降压药变更",
+          summary: "氨氯地平 10mg 每日一次",
+          target_entity_id: father.id,
+          proposed_payload: { fact_key: "med:amlodipine", dosage: "10mg" },
+        },
+      ],
+      { origin: "scribe" },
+    );
+    expect(dupPending.proposals).toHaveLength(0);
+    expect(dupPending.skipped_duplicates).toHaveLength(1);
+    expect(dupPending.skipped_duplicates[0]!.reason).toBe("pending_duplicate");
+    expect(dupPending.skipped_duplicates[0]!.existing_proposal_id).toBe(first.proposals[0]!.id);
+
+    // 4. Reject proposal -> re-proposing within 90-day cooldown is blocked
+    await repo.resolveProposal(first.proposals[0]!.id, { decision: "reject" });
+    const afterReject = await repo.createProposalBatch(
+      "ses_3",
+      [
+        {
+          kind: "fact",
+          action: "create",
+          domain: "health",
+          risk_level: "L1_high",
+          title: "降压药调整",
+          summary: "氨氯地平 10mg 每日一次",
+          target_entity_id: father.id,
+          proposed_payload: { fact_key: "med:amlodipine", dosage: "10mg" },
+        },
+      ],
+      { origin: "scribe", rejectedCooldownDays: 90 },
+    );
+    expect(afterReject.proposals).toHaveLength(0);
+    expect(afterReject.skipped_rejected).toHaveLength(1);
+
+    // 5. Auto-log idempotency + merge/decay outbox chain
+    const l1 = await repo.createAutoLog({
+      session_id: "ses_1",
+      summary: "爸爸喜欢晚饭后散步",
+      domain: "family_life",
+      graphiti_episode_id: "ep_1",
+      idempotency_key: "remember:call_r1",
+    });
+    const l1Replay = await repo.createAutoLog({
+      session_id: "ses_1",
+      summary: "爸爸喜欢晚饭后散步",
+      domain: "family_life",
+      graphiti_episode_id: "ep_1",
+      idempotency_key: "remember:call_r1",
+    });
+    expect(l1Replay.id).toBe(l1.id);
+
+    const l2 = await repo.createAutoLog({
+      session_id: "ses_2",
+      summary: "张建国晚上饭后常去散步半小时",
+      domain: "family_life",
+      graphiti_episode_id: "ep_2",
+    });
+    const mergedNew = await repo.createAutoLog({
+      session_id: "",
+      summary: "张建国习惯晚饭后散步半小时",
+      domain: "family_life",
+      graphiti_episode_id: "ep_merged",
+      origin: "dreaming",
+    });
+    const mergeRes = await repo.markAutoLogsMerged([l1.id, l2.id], mergedNew.id);
+    expect(mergeRes.merged_count).toBe(2);
+    expect(mergeRes.outbox_ids).toHaveLength(2);
+    expect((await repo.getAutoLog(l1.id))?.status).toBe("merged");
+    expect((await repo.getAutoLog(l1.id))?.merged_into_id).toBe(mergedNew.id);
+  });
+
+  it("computes strict maxCompactedEntryId excluding head marker and uncompacted tail, and detects abnormal metric trends", async () => {
+    const entries = [
+      { id: 1 as EntryId, kind: "pi.compaction", head: 1 as EntryId } as unknown as EntryRecord,
+      { id: 5 as EntryId, kind: "pi.user" } as unknown as EntryRecord,
+      { id: 9 as EntryId, kind: "pi.assistant" } as unknown as EntryRecord,
+      { id: 12 as EntryId, kind: "pi.user" } as unknown as EntryRecord,
+    ];
+    expect(resolveMaxCompactedEntryId(entries, 10 as EntryId)).toBe(9);
+
+    const repo = await createTestRepo();
+    const father = await repo.createEntity({
+      id: "ent_father",
+      entity_type: "person",
+      canonical_name: "张建国",
+      display_label: "爸爸",
+    });
+    // Consecutive >= 2 abnormal BP readings
+    await repo.recordMetric({
+      entity_id: father.id,
+      domain: "health",
+      metric_key: "bp_systolic",
+      metric_label: "收缩压",
+      value_num: 145,
+      unit: "mmHg",
+      ref_low: 90,
+      ref_high: 139,
+      measured_at: "2026-11-10",
+    });
+    await repo.recordMetric({
+      entity_id: father.id,
+      domain: "health",
+      metric_key: "bp_systolic",
+      metric_label: "收缩压",
+      value_num: 152,
+      unit: "mmHg",
+      ref_low: 90,
+      ref_high: 139,
+      measured_at: "2026-11-25",
+    });
+    // Monotonic 3 readings >= 15% rise (within ref range)
+    await repo.recordMetric({
+      entity_id: father.id,
+      domain: "health",
+      metric_key: "uric_acid",
+      metric_label: "尿酸",
+      value_num: 300,
+      unit: "umol/L",
+      ref_low: 208,
+      ref_high: 428,
+      measured_at: "2026-09-01",
+    });
+    await repo.recordMetric({
+      entity_id: father.id,
+      domain: "health",
+      metric_key: "uric_acid",
+      metric_label: "尿酸",
+      value_num: 340,
+      unit: "umol/L",
+      ref_low: 208,
+      ref_high: 428,
+      measured_at: "2026-10-01",
+    });
+    await repo.recordMetric({
+      entity_id: father.id,
+      domain: "health",
+      metric_key: "uric_acid",
+      metric_label: "尿酸",
+      value_num: 380,
+      unit: "umol/L",
+      ref_low: 208,
+      ref_high: 428,
+      measured_at: "2026-11-01",
+    });
+
+    const trends = await repo.findAbnormalMetricTrends();
+    expect(trends).toHaveLength(2);
+    expect(trends.find((t) => t.metric_key === "bp_systolic")?.reason).toBe("consecutive_abnormal");
+    expect(trends.find((t) => t.metric_key === "uric_acid")?.reason).toBe("monotonic_shift_15pct");
+
+    const fp1 = computeProposalFingerprint({
+      kind: "reminder",
+      domain: "health",
+      target_entity_id: father.id,
+      proposed_payload: { trend_metric_key: "bp_systolic", latest_measured_at: "2026-11-25" },
+    });
+    const fp2 = computeProposalFingerprint({
+      kind: "reminder",
+      domain: "health",
+      target_entity_id: father.id,
+      proposed_payload: { trend_metric_key: "bp_systolic", latest_measured_at: "2026-11-25" },
+    });
+    expect(fp1).toBe(fp2);
   });
 });

@@ -162,7 +162,10 @@ class MemoryGraphClient:
             from graphiti_core.cross_encoder.openai_reranker_client import (
                 OpenAIRerankerClient,
             )
-            from graphiti_core.driver.falkordb_driver import FalkorDriver
+            from graphiti_core.driver.falkordb_driver import (
+                FalkorDriver,
+                FalkorDriverSession,
+            )
             from graphiti_core.embedder.openai import (
                 OpenAIEmbedder,
                 OpenAIEmbedderConfig,
@@ -172,7 +175,54 @@ class MemoryGraphClient:
                 OpenAIGenericClient,
             )
 
-            driver = FalkorDriver(
+            def _sanitize_prop_val(val: Any) -> Any:
+                if val is None or isinstance(val, (str, int, float, bool)):
+                    return val
+                if isinstance(val, dict):
+                    return json.dumps(val, ensure_ascii=False)
+                if isinstance(val, (list, tuple)):
+                    cleaned = []
+                    for item in val:
+                        if item is None:
+                            continue
+                        if isinstance(item, (str, int, float, bool)):
+                            cleaned.append(item)
+                        else:
+                            cleaned.append(json.dumps(item, ensure_ascii=False))
+                    # FalkorDB requires homogeneous primitive arrays; coerce mixed types to str
+                    if len(cleaned) > 1:
+                        types = {type(x) for x in cleaned}
+                        if len(types) > 1 and not types.issubset({int, float}):
+                            cleaned = [str(x) for x in cleaned]
+                    return cleaned
+                return str(val)
+
+            def _sanitize_falkor_params(params: Any) -> Any:
+                if not isinstance(params, dict):
+                    return params
+                out: dict[str, Any] = {}
+                for k, v in params.items():
+                    if isinstance(v, list) and v and all(isinstance(item, dict) for item in v):
+                        out[k] = [
+                            {pk: _sanitize_prop_val(pv) for pk, pv in item.items()}
+                            for item in v
+                        ]
+                    elif isinstance(v, dict):
+                        out[k] = {pk: _sanitize_prop_val(pv) for pk, pv in v.items()}
+                    else:
+                        out[k] = _sanitize_prop_val(v)
+                return out
+
+            class _SafeFalkorSession(FalkorDriverSession):
+                async def _query(self, cypher: str, params: Any) -> Any:
+                    return await super()._query(cypher, _sanitize_falkor_params(params))
+
+            class _SafeFalkorDriver(FalkorDriver):
+                def session(self, database: str | None = None):
+                    db_name = database or self._database
+                    return _SafeFalkorSession(self.client.select_graph(db_name))
+
+            driver = _SafeFalkorDriver(
                 host=cfg.falkordb_host,
                 port=cfg.falkordb_port,
                 password=cfg.falkordb_password or None,

@@ -7,6 +7,7 @@ import { z } from "zod";
 import { DomainError, type HarnessRuntimeService } from "../runtime/service.js";
 import { listWorkspaceTree, readWorkspaceFile, WorkspacePathError } from "../runtime/workspace.js";
 import type {
+  MemoryAutoLogStatus,
   MemoryDomain,
   MemoryEntityType,
   MemoryProposalStatus,
@@ -599,7 +600,12 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
   });
 
   app.post("/v1/sessions/:id/archive", async (c) => {
-    const session = await service.archiveSession(c.req.param("id"));
+    const flushParam = c.req.query("flush_memory");
+    const flushMemory =
+      flushParam === undefined ? undefined : flushParam !== "false" && flushParam !== "0";
+    const session = await service.archiveSession(c.req.param("id"), {
+      ...(flushMemory !== undefined ? { flush_memory: flushMemory } : {}),
+    });
     return c.json(session);
   });
 
@@ -624,8 +630,11 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
   });
 
   app.delete("/v1/sessions/:id", async (c) => {
-    await service.deleteSession(c.req.param("id"));
-    return c.json({ id: c.req.param("id"), deleted: true });
+    const flushParam = c.req.query("flush_memory");
+    const flushMemory =
+      flushParam === undefined ? true : flushParam !== "false" && flushParam !== "0";
+    await service.deleteSession(c.req.param("id"), { flush_memory: flushMemory });
+    return c.json({ id: c.req.param("id"), deleted: true, flush_memory: flushMemory });
   });
 
   // ==================== Workspace (Host-side, Zero Container Startup) ====================
@@ -982,7 +991,7 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
 
   app.get("/v1/memory/auto-logs", async (c) => {
     const sessionId = c.req.query("session_id");
-    const statusParam = c.req.query("status") as "committed" | "reverted" | undefined;
+    const statusParam = c.req.query("status") as MemoryAutoLogStatus | undefined;
     const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
     const items = await service.memoryRepo.listAutoLogs({
       session_id: sessionId,
@@ -997,9 +1006,52 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
     return c.json(log);
   });
 
+  app.post("/v1/sessions/:id/scribe", async (c) => {
+    const result = await service.scribeSessionMemory(c.req.param("id"));
+    return c.json(result);
+  });
+
   app.post("/v1/sessions/:id/distill", async (c) => {
     const result = await service.distillSessionMemory(c.req.param("id"));
     return c.json(result);
+  });
+
+  app.post("/v1/memory/dreaming/run", async (c) => {
+    let idleMinAgeMs: number | undefined;
+    const text = await c.req.text();
+    if (text.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(text) as { idle_min_age_ms?: number };
+        if (typeof parsed.idle_min_age_ms === "number" && parsed.idle_min_age_ms >= 0) {
+          idleMinAgeMs = parsed.idle_min_age_ms;
+        }
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "Request body must be valid JSON" } }, 400);
+      }
+    }
+    const outcome = await service.runMemoryDreaming({
+      trigger: "manual",
+      ...(idleMinAgeMs !== undefined ? { idleMinAgeMs } : {}),
+    });
+    if (!outcome.accepted && outcome.reason === "already_running") {
+      return c.json(
+        {
+          error: {
+            code: "DREAMING_IN_PROGRESS",
+            message: "A dreaming consolidation run is already in progress",
+          },
+          active_run_id: outcome.active_run_id ?? null,
+        },
+        409,
+      );
+    }
+    return c.json(outcome);
+  });
+
+  app.get("/v1/memory/dreaming/runs", async (c) => {
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : 20;
+    const items = await service.listMemoryDreamingRuns(limit);
+    return c.json({ items });
   });
 
   app.get("/v1/memory/export/:entityId", async (c) => {

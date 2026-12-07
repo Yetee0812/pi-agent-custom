@@ -24,9 +24,10 @@ import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import type { LoadedConfig } from "../config/loader.js";
 import { MemoryServiceClient } from "../memory/client.js";
 import { MEMORY_TOOL_NAMES } from "../memory/context-section.js";
-import { TurnDistillationWorker, type DistillResult } from "../memory/distiller.js";
+import { MemoryDreamingEngine, type DreamingRunOutcome } from "../memory/dreaming.js";
 import { exportMemberMarkdown, type ExportFormat } from "../memory/exporter.js";
 import { MemorySyncOutboxWorker } from "../memory/outbox.js";
+import { MemoryScribeRunner } from "../memory/scribe-agent.js";
 import { ModelTierRouter } from "../models/router.js";
 import { DockerClient } from "../sandbox/docker.js";
 import { EnvironmentBuilder, validateEnvVars } from "../sandbox/env-builder.js";
@@ -51,6 +52,9 @@ import type {
   EnvironmentVersion,
   FileRecord,
   McpServerConfig,
+  MemoryAutoLogRecord,
+  MemoryProposalRecord,
+  MemoryScribeJobRecord,
   ModelTier,
   MultiagentConfig,
   PermissionPolicy,
@@ -67,7 +71,10 @@ import {
   createListDirTool,
 } from "../tools/builtin/sandbox-extra.js";
 import { createTodoWriteTool, createWorkingTodosSection, SessionTodosDoc } from "../tools/builtin/todo-write.js";
-import { createFamilyMemoryExtension } from "../tools/builtin/family-memory.js";
+import {
+  createFamilyMemoryExtension,
+  type MemoryCallerContext,
+} from "../tools/builtin/family-memory.js";
 import { createWebFetchTool, WebFetchService } from "../tools/builtin/web-fetch.js";
 import { createWebSearchTool, WebSearchService } from "../tools/builtin/web-search.js";
 import { buildCoordinatorExtension } from "../tools/coordinator/delegate-agent.js";
@@ -156,7 +163,8 @@ export class HarnessRuntimeService {
   readonly memoryRepo!: MemoryRepository;
   readonly memoryClient: MemoryServiceClient;
   readonly memoryOutbox!: MemorySyncOutboxWorker;
-  readonly memoryDistiller!: TurnDistillationWorker;
+  readonly memoryScribe!: MemoryScribeRunner;
+  readonly memoryDreaming!: MemoryDreamingEngine;
   readonly docker: DockerClient;
   readonly builder!: EnvironmentBuilder;
   readonly sandboxManager!: LazySandboxManager;
@@ -172,6 +180,8 @@ export class HarnessRuntimeService {
 
   // Map child (sub-agent) conversation IDs back to root session ID so sub-agents share the same sandbox
   private readonly childToParentConv = new Map<string, string>();
+  // Map Scribe background conversation IDs back to their origin job/session
+  private readonly scribeConvToJob = new Map<string, MemoryScribeJobRecord>();
   private readonly registeredDynamicExtensions = new Map<string, Extension>();
   private backupTimer: NodeJS.Timeout | null = null;
 
@@ -230,6 +240,9 @@ export class HarnessRuntimeService {
     const stdioMcp = new ContainerStdioMcpManager(sandboxManager);
     (this as { stdioMcp: ContainerStdioMcpManager }).stdioMcp = stdioMcp;
 
+    // One-time idempotent startup migration for legacy v1 `default-agent` missing memory_* tools
+    await this.migrateDefaultAgentMemoryTools();
+
     // Install base extensions in registry
     this.installCoreExtensions();
 
@@ -274,58 +287,66 @@ export class HarnessRuntimeService {
     );
     (this as { harness: Harness }).harness = harness;
 
-    const projector = new EventProjector(harness, repo, this.bus, {
-      onSessionIdle: (sessionId, stopReason) => {
-        if (stopReason === "end_turn" && cfg.memory.enabled && cfg.memory.auto_distill_on_idle) {
-          this.memoryDistiller.scheduleOnIdle(sessionId);
-        }
-      },
-    });
+    // No per-turn idle distillation in v2: primary agent writes directly in-turn
+    const projector = new EventProjector(harness, repo, this.bus);
     (this as { projector: EventProjector }).projector = projector;
 
-    const memoryDistiller = new TurnDistillationWorker({
+    const memoryScribe = new MemoryScribeRunner({
       config: cfg.memory,
       harness,
+      registry: this.registry,
       modelRouter: this.modelRouter,
       memoryRepo,
-      memoryClient: this.memoryClient,
-      resolveSession: async (sessionId) => {
-        const s = await repo.getSession(sessionId);
-        return s ? { id: s.id, conversation_id: s.conversation_id } : undefined;
+      isSessionMemoryEnabled: async (sessionId) => this.isSessionMemoryEnabled(sessionId),
+      onRegisterScribeConversation: (scribeConvId, job) => {
+        this.scribeConvToJob.set(scribeConvId, job);
       },
-      onDistillationStatus: ({ sessionId, active }) => {
+      onScribeStatus: ({ sessionId, active, jobId }) => {
         this.bus.publishEphemeral({
           session_id: sessionId,
           thread_id: sessionId,
           type: "memory.distillation_status",
-          payload: { active, session_id: sessionId },
+          payload: { active, session_id: sessionId, ...(jobId ? { job_id: jobId } : {}) },
           created_at: Date.now(),
         });
       },
-      onProposalsCreated: async ({ sessionId, batchId, proposals, source }) => {
-        await projector.emitPersisted(
-          sessionId,
-          "memory.proposals_created",
-          {
-            batch_id: batchId,
-            source,
-            count: proposals.length,
-            proposals,
-          },
-          { sourceKey: `mem_proposals:${batchId}` },
-        );
-      },
-      onAutoSaved: async ({ sessionId, logs }) => {
-        await projector.emitPersisted(sessionId, "memory.auto_saved", {
-          count: logs.length,
-          logs,
-        });
-      },
-      onDistillUsage: async ({ conversationId, usage }) => {
-        await this.recordToolUsage(conversationId, "memory.distillation", usage);
+      onScribeUsage: async ({ conversationId, usage }) => {
+        await this.recordToolUsage(conversationId, "memory.scribe", usage);
       },
     });
-    (this as { memoryDistiller: TurnDistillationWorker }).memoryDistiller = memoryDistiller;
+    (this as { memoryScribe: MemoryScribeRunner }).memoryScribe = memoryScribe;
+
+    const memoryDreaming = new MemoryDreamingEngine({
+      config: cfg.memory,
+      repo,
+      memoryRepo,
+      memoryClient: this.memoryClient,
+      modelRouter: this.modelRouter,
+      scribeRunner: memoryScribe,
+      isSessionMemoryEnabled: async (sessionId) => this.isSessionMemoryEnabled(sessionId),
+      onProposalsCreated: async ({ batchId, proposals }) => {
+        this.bus.publishGlobal({
+          type: "memory.proposals_created",
+          payload: {
+            batch_id: batchId,
+            origin: "dreaming",
+            count: proposals.length,
+          },
+          created_at: Date.now(),
+        });
+      },
+      onDreamingCompleted: (run) => {
+        this.bus.publishGlobal({
+          type: "memory.dreaming_completed",
+          payload: { run_id: run.id, status: run.status, summary: run.summary, stats: run.stats },
+          created_at: Date.now(),
+        });
+      },
+      flushOutbox: async () => {
+        await memoryOutbox.flushOnce();
+      },
+    });
+    (this as { memoryDreaming: MemoryDreamingEngine }).memoryDreaming = memoryDreaming;
 
     // Emit sandbox.status_changed persisted events
     sandboxManager.onStatusChange(async (sessionId, status, detail) => {
@@ -347,14 +368,94 @@ export class HarnessRuntimeService {
       await sandboxManager.recoverOrphanContainers().catch(() => {});
     }
 
-    // Resume unfinished durable tasks
+    // Resume unfinished durable tasks & recover pending/interrupted Scribe jobs
     harness.resume();
+    await memoryScribe.start();
 
     if (!options.skipReaper) {
       sandboxManager.startReaper(10_000);
       memoryOutbox.start();
+      memoryDreaming.start();
       this.startDailyBackupAndCleanup();
     }
+  }
+
+  /**
+   * Idempotent startup migration: appends the 7 `memory_*` tools to an unmodified legacy
+   * `default-agent` (v1) created before v2, without touching user-edited agent versions.
+   */
+  private async migrateDefaultAgentMemoryTools(): Promise<void> {
+    const rows = await this.sqlite.db.all<{ id: string; latest_version: number }>(
+      `SELECT id, latest_version FROM agents WHERE name = 'default-agent' AND latest_version = 1 AND archived = 0`,
+    );
+    const memorySet = new Set<string>(MEMORY_TOOL_NAMES);
+    for (const row of rows) {
+      const ver = await this.repo.getAgentVersion(row.id, 1);
+      if (!ver) continue;
+      const existingNames = new Set(
+        ver.builtin_tools.map((t) => (typeof t === "string" ? t : t.name)),
+      );
+      const hasAnyMemoryTool = [...existingNames].some((n) => memorySet.has(n));
+      if (hasAnyMemoryTool) continue;
+      const updatedTools = [...ver.builtin_tools, ...MEMORY_TOOL_NAMES];
+      await this.sqlite.db.run(
+        `UPDATE agent_versions SET builtin_tools_json = ? WHERE agent_id = ? AND version = 1`,
+        JSON.stringify(updatedTools),
+        row.id,
+      );
+    }
+  }
+
+  async isSessionMemoryEnabled(sessionId: string): Promise<boolean> {
+    const session = await this.repo.getSession(sessionId);
+    if (!session) {
+      // Session was already deleted after job enqueue -> allow job to run
+      return true;
+    }
+    const agtVer = await this.repo.getAgentVersion(session.agent_id, session.agent_version);
+    const list = session.overrides.builtin_tools ?? agtVer?.builtin_tools ?? [];
+    const memorySet = new Set<string>(MEMORY_TOOL_NAMES);
+    return list.some((item) => memorySet.has(typeof item === "string" ? item : item.name));
+  }
+
+  private async resolveMemoryCallerContext(conversationId: string): Promise<MemoryCallerContext> {
+    // 1. Check Scribe background conversation map (with SQLite fallback after process restart)
+    let job = this.scribeConvToJob.get(conversationId);
+    if (!job) {
+      job = await this.memoryRepo.getScribeJobByScribeConversationId(conversationId);
+      if (job) {
+        this.scribeConvToJob.set(conversationId, job);
+      }
+    }
+    if (job) {
+      const originSession = await this.repo.getSession(job.session_id);
+      return {
+        origin: "scribe",
+        sessionId: job.session_id,
+        sessionExists: Boolean(originSession),
+        sessionActive: Boolean(originSession && originSession.status !== "archived"),
+        workspaceDir: originSession?.workspace_dir,
+      };
+    }
+
+    // 2. Normal primary agent (or delegated sub-agent) conversation
+    const session = await this.resolveSessionForConversation(conversationId);
+    if (session) {
+      return {
+        origin: "agent",
+        sessionId: session.id,
+        sessionExists: true,
+        sessionActive: session.status !== "archived",
+        workspaceDir: session.workspace_dir,
+      };
+    }
+
+    return {
+      origin: "agent",
+      sessionId: `conv_${conversationId}`,
+      sessionExists: false,
+      sessionActive: false,
+    };
   }
 
   private installCoreExtensions(): void {
@@ -428,27 +529,66 @@ export class HarnessRuntimeService {
       }),
     );
 
-    // 5. Family Long-Term Memory extension (family_context section + 6 zero-container Brain tools)
+    // 5. Family Long-Term Memory extension (family_context section + 7 zero-container Brain tools)
     this.registry.install(
       createFamilyMemoryExtension({
         config: this.loadedConfig.config.memory,
         memoryRepo: this.memoryRepo,
         memoryClient: this.memoryClient,
-        resolveSessionByConversation: async (convId) =>
-          this.resolveSessionForConversation(convId),
-        onProposalsCreated: async ({ sessionId, batchId, proposals, source }) => {
-          if (!this.projector) return;
-          await this.projector.emitPersisted(
-            sessionId,
-            "memory.proposals_created",
-            {
-              batch_id: batchId,
-              source,
-              count: proposals.length,
-              proposals,
-            },
-            { sourceKey: `mem_proposals:${batchId}` },
-          );
+        resolveCallerContext: async (convId) => this.resolveMemoryCallerContext(convId),
+        onProposalsCreated: async ({
+          sessionId,
+          batchId,
+          proposals,
+          origin,
+          sessionExists,
+          sessionActive,
+        }) => {
+          if (sessionExists && sessionActive && this.projector) {
+            await this.projector.emitPersisted(
+              sessionId,
+              "memory.proposals_created",
+              {
+                batch_id: batchId,
+                source: origin,
+                origin,
+                count: proposals.length,
+                proposals,
+              },
+              { sourceKey: `mem_proposals:${batchId}` },
+            );
+          } else {
+            // Never write orphan rows to `events` for archived/deleted/global sessions
+            this.bus.publishGlobal({
+              type: "memory.proposals_created",
+              payload: {
+                batch_id: batchId,
+                session_id: sessionId,
+                origin,
+                count: proposals.length,
+              },
+              created_at: Date.now(),
+            });
+          }
+        },
+        onAutoSaved: async ({ sessionId, logs, origin, sessionExists, sessionActive }) => {
+          if (sessionExists && sessionActive && this.projector) {
+            await this.projector.emitPersisted(sessionId, "memory.auto_saved", {
+              count: logs.length,
+              logs,
+              origin,
+            });
+          } else {
+            this.bus.publishGlobal({
+              type: "memory.auto_saved",
+              payload: {
+                session_id: sessionId,
+                origin,
+                count: logs.length,
+              },
+              created_at: Date.now(),
+            });
+          }
         },
       }),
     );
@@ -492,12 +632,24 @@ export class HarnessRuntimeService {
             await this.repo.updateSessionStatus(info.sessionId, "running");
           }
         },
-        beforeCompactDistill: async (sessionId) => {
+        onBeforeCompactEnqueue: async (info) => {
           const memCfg = this.loadedConfig.config.memory;
-          if (!memCfg.enabled || !memCfg.auto_distill_before_compact || !this.memoryDistiller) {
+          if (!memCfg.enabled || !memCfg.scribe_on_compact || !this.memoryScribe) {
             return;
           }
-          await this.memoryDistiller.distillSession(sessionId, { trigger: "before_compact" });
+          const memEnabled = await this.isSessionMemoryEnabled(info.sessionId);
+          if (!memEnabled) return;
+          const cursor = await this.memoryRepo.getDistillationCursor(info.sessionId);
+          const prevLast = cursor?.last_entry_id ?? 0;
+          if (info.maxCompactedEntryId <= prevLast) return;
+          // Non-blocking durable enqueue (< 10ms); Scribe consumes asynchronously
+          await this.memoryScribe.enqueueRange({
+            sessionId: info.sessionId,
+            conversationId: info.conversationId,
+            fromEntryId: prevLast + 1,
+            toEntryId: info.maxCompactedEntryId,
+            trigger: "compact",
+          });
         },
         onSummaryUsage: async (info) => {
           await this.recordToolUsage(info.conversationId, "compaction.summary", info.usage);
@@ -780,7 +932,17 @@ export class HarnessRuntimeService {
     compaction?: AgentCompactionOverride | null;
     max_turns?: number | null;
   }): Promise<AgentRecord> {
-    const builtinTools = input.builtin_tools ?? ["bash", "read", "write", "edit", "grep", "glob", "list_dir", "todo_write"];
+    const builtinTools = input.builtin_tools ?? [
+      "bash",
+      "read",
+      "write",
+      "edit",
+      "grep",
+      "glob",
+      "list_dir",
+      "todo_write",
+      ...MEMORY_TOOL_NAMES,
+    ];
     this.validateBuiltinTools(builtinTools);
     const mcpServers = input.mcp_servers ?? [];
     const mcpToolsCache = await this.discoverMcpToolsCache(mcpServers, input.mcp_tools_cache);
@@ -1110,6 +1272,7 @@ export class HarnessRuntimeService {
       "harness.sandbox-extra",
       "harness.brain-tools",
       "harness.context-prompt",
+      "harness.family-memory",
       "harness.core-hooks",
     ]) {
       const ext = snap.extension(coreName);
@@ -1246,9 +1409,27 @@ export class HarnessRuntimeService {
     return out;
   }
 
-  async archiveSession(sessionId: string): Promise<SessionRecord> {
+  async archiveSession(
+    sessionId: string,
+    opts?: { flush_memory?: boolean },
+  ): Promise<SessionRecord> {
     const session = await this.repo.getSession(sessionId);
     if (!session) throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
+
+    const memCfg = this.loadedConfig.config.memory;
+    const shouldFlush =
+      memCfg.enabled && memCfg.scribe_on_archive && opts?.flush_memory !== false;
+    if (shouldFlush && this.memoryScribe) {
+      await this.memoryScribe
+        .enqueueSessionTail({
+          sessionId: session.id,
+          conversationId: session.conversation_id,
+          trigger: "archive",
+        })
+        .catch((err) => {
+          console.warn(`[archiveSession] failed to enqueue scribe job for ${sessionId}:`, err);
+        });
+    }
 
     const conv = await this.harness.conversation(
       Number(session.conversation_id) as ConversationId,
@@ -1267,9 +1448,27 @@ export class HarnessRuntimeService {
     return (await this.repo.getSession(sessionId))!;
   }
 
-  async deleteSession(sessionId: string): Promise<void> {
+  async deleteSession(
+    sessionId: string,
+    opts?: { flush_memory?: boolean },
+  ): Promise<void> {
     const session = await this.repo.getSession(sessionId);
     if (!session) throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
+
+    const memCfg = this.loadedConfig.config.memory;
+    // Default flush_memory=true unless explicitly disabled (?flush_memory=false)
+    const shouldFlush = memCfg.enabled && opts?.flush_memory !== false;
+    if (shouldFlush && this.memoryScribe) {
+      await this.memoryScribe
+        .enqueueSessionTail({
+          sessionId: session.id,
+          conversationId: session.conversation_id,
+          trigger: "delete",
+        })
+        .catch((err) => {
+          console.warn(`[deleteSession] failed to enqueue scribe job for ${sessionId}:`, err);
+        });
+    }
 
     const conv = await this.harness.conversation(
       Number(session.conversation_id) as ConversationId,
@@ -1346,7 +1545,6 @@ export class HarnessRuntimeService {
 
     switch (body.type) {
       case "user.message": {
-        this.memoryDistiller?.cancelScheduled(sessionId);
         const textContent = typeof p.content === "string" ? p.content : "";
         const attachments = Array.isArray(p.attachments) ? p.attachments : [];
         const mode = p.mode ?? "normal";
@@ -1769,21 +1967,37 @@ export class HarnessRuntimeService {
   async getMemoryOverview() {
     const today = new Date().toISOString().slice(0, 10);
     const in30Days = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const [entities, relations, redlines, pendingProposalsCount, upcomingReminders, autoLogs, outbox, graphHealth] =
-      await Promise.all([
-        this.memoryRepo.listEntities(),
-        this.memoryRepo.listRelations({ status: "active" }),
-        this.memoryRepo.listFacts({ status: "active", redline_only: true }),
-        this.memoryRepo.countPendingProposals(),
-        this.memoryRepo.listReminders({ status: "active", due_before: in30Days, limit: 50 }),
-        this.memoryRepo.listAutoLogs({ limit: 30 }),
-        this.memoryRepo.getOutboxStats(),
-        this.memoryClient.health(),
-      ]);
+    const [
+      entities,
+      relations,
+      redlines,
+      pendingProposalsCount,
+      upcomingReminders,
+      autoLogs,
+      outbox,
+      graphHealth,
+      dreamingRuns,
+      pendingScribeJobs,
+    ] = await Promise.all([
+      this.memoryRepo.listEntities(),
+      this.memoryRepo.listRelations({ status: "active" }),
+      this.memoryRepo.listFacts({ status: "active", redline_only: true }),
+      this.memoryRepo.countPendingProposals(),
+      this.memoryRepo.listReminders({ status: "active", due_before: in30Days, limit: 50 }),
+      this.memoryRepo.listAutoLogs({ limit: 30 }),
+      this.memoryRepo.getOutboxStats(),
+      this.memoryClient.health(),
+      this.memoryRepo.listDreamingRuns(5),
+      this.memoryRepo.listScribeJobs({ status: "pending", limit: 50 }),
+    ]);
 
     return {
       enabled: this.loadedConfig.config.memory.enabled,
       auto_commit_l0: this.loadedConfig.config.memory.auto_commit_l0,
+      dreaming_enabled: this.loadedConfig.config.memory.dreaming_enabled,
+      dreaming_hour_local: this.loadedConfig.config.memory.dreaming_hour_local,
+      latest_dreaming_run: dreamingRuns[0] ?? null,
+      scribe_jobs_pending: pendingScribeJobs.length,
       today,
       entities,
       relations,
@@ -1812,8 +2026,10 @@ export class HarnessRuntimeService {
       throw new DomainError(404, "PROPOSAL_NOT_FOUND", `Memory proposal not found: ${proposalId}`);
     }
 
-    const session = await this.repo.getSession(result.proposal.session_id);
-    if (session) {
+    const session = result.proposal.session_id
+      ? await this.repo.getSession(result.proposal.session_id)
+      : undefined;
+    if (session && session.status !== "archived") {
       await this.projector.emitPersisted(
         session.id,
         "memory.proposal_resolved",
@@ -1865,8 +2081,10 @@ export class HarnessRuntimeService {
     if (!result) {
       throw new DomainError(404, "AUTO_LOG_NOT_FOUND", `Auto memory log not found: ${logId}`);
     }
-    const session = await this.repo.getSession(result.log.session_id);
-    if (session) {
+    const session = result.log.session_id
+      ? await this.repo.getSession(result.log.session_id)
+      : undefined;
+    if (session && session.status !== "archived") {
       await this.projector.emitPersisted(
         session.id,
         "memory.auto_reverted",
@@ -1883,12 +2101,80 @@ export class HarnessRuntimeService {
     return result.log;
   }
 
-  async distillSessionMemory(sessionId: string): Promise<DistillResult> {
+  async scribeSessionMemory(sessionId: string): Promise<{
+    session_id: string;
+    skipped: boolean;
+    reason?: string;
+    job: MemoryScribeJobRecord | null;
+    proposals: MemoryProposalRecord[];
+    auto_saved: MemoryAutoLogRecord[];
+  }> {
     const session = await this.repo.getSession(sessionId);
     if (!session) {
       throw new DomainError(404, "SESSION_NOT_FOUND", `Session not found: ${sessionId}`);
     }
-    return this.memoryDistiller.distillSession(sessionId, { trigger: "manual", force: true });
+
+    const beforeProposals = new Set(
+      (await this.memoryRepo.listProposals({ session_id: sessionId, limit: 500 })).map((p) => p.id),
+    );
+    const beforeAutoLogs = new Set(
+      (await this.memoryRepo.listAutoLogs({ session_id: sessionId, limit: 200 })).map((l) => l.id),
+    );
+
+    const enqueued = await this.memoryScribe.enqueueSessionTail({
+      sessionId: session.id,
+      conversationId: session.conversation_id,
+      trigger: "manual",
+      skipEnabledCheck: true,
+    });
+    if (!enqueued) {
+      return {
+        session_id: sessionId,
+        skipped: true,
+        reason: "no_new_dialogue",
+        job: null,
+        proposals: [],
+        auto_saved: [],
+      };
+    }
+
+    const settled = await this.memoryScribe.waitForJob(
+      enqueued.job.id,
+      this.loadedConfig.config.memory.scribe_timeout_ms + 15_000,
+    );
+
+    const newProposals = (
+      await this.memoryRepo.listProposals({ session_id: sessionId, limit: 500 })
+    ).filter((p) => !beforeProposals.has(p.id));
+    const newAutoLogs = (
+      await this.memoryRepo.listAutoLogs({ session_id: sessionId, limit: 200 })
+    ).filter((l) => !beforeAutoLogs.has(l.id));
+
+    return {
+      session_id: sessionId,
+      skipped: settled.status === "skipped",
+      ...(settled.result.skipped_reason ? { reason: settled.result.skipped_reason } : {}),
+      job: settled,
+      proposals: newProposals,
+      auto_saved: newAutoLogs,
+    };
+  }
+
+  /** Backwards-compatible alias for `/v1/sessions/:id/distill` */
+  async distillSessionMemory(sessionId: string) {
+    return this.scribeSessionMemory(sessionId);
+  }
+
+  async runMemoryDreaming(opts?: {
+    trigger?: "scheduled" | "catchup" | "manual";
+    idleMinAgeMs?: number;
+    now?: number;
+  }): Promise<DreamingRunOutcome> {
+    return this.memoryDreaming.runDreaming(opts);
+  }
+
+  async listMemoryDreamingRuns(limit = 20) {
+    return this.memoryRepo.listDreamingRuns(limit);
   }
 
   async exportMemoryMarkdown(entityId: string, format: ExportFormat = "medical_brief") {
@@ -1976,7 +2262,8 @@ export class HarnessRuntimeService {
       clearInterval(this.backupTimer);
       this.backupTimer = null;
     }
-    this.memoryDistiller?.stopAll();
+    this.memoryDreaming?.stop();
+    this.memoryScribe?.stop();
     this.memoryOutbox?.stop();
     await this.projector.detachAll();
     await this.sandboxManager.shutdownAll();

@@ -50,6 +50,8 @@ export function ChatWorkbench() {
   const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
   const [compactInstructions, setCompactInstructions] = useState("");
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [flushMemoryBeforeDelete, setFlushMemoryBeforeDelete] = useState(true);
   const compactPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const sessionsQ = useQuery({
@@ -157,10 +159,10 @@ export function ChatWorkbench() {
   });
 
   const distillMut = useMutation({
-    mutationFn: (id: string) => api.distillSession(id),
+    mutationFn: (id: string) => api.scribeSession(id),
     onSuccess: (res) => {
       const msg = res.skipped
-        ? "暂无新增对话内容可整理"
+        ? "暂无新增漏记内容需要整理"
         : `整理完成：${res.proposals.length} 条待确认，${res.auto_saved.length} 条自动记`;
       setCompactNotice(msg);
       setTimeout(() => setCompactNotice(null), 3500);
@@ -170,16 +172,24 @@ export function ChatWorkbench() {
   });
 
   const archiveMut = useMutation({
-    mutationFn: (id: string) => api.archiveSession(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
+    mutationFn: (id: string) => api.archiveSession(id, true),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
+      void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+      void qc.invalidateQueries({ queryKey: ["memory-proposals"] });
+    },
   });
 
   const deleteMut = useMutation({
-    mutationFn: (id: string) => api.deleteSession(id),
-    onSuccess: (_data, id) => {
+    mutationFn: ({ id, flushMemory }: { id: string; flushMemory: boolean }) =>
+      api.deleteSession(id, flushMemory),
+    onSuccess: (_data, { id }) => {
+      setDeleteTargetId(null);
       clearSessionStream(id);
       if (activeSessionId === id) setActiveSessionId(null);
       void qc.invalidateQueries({ queryKey: ["sessions"] });
+      void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+      void qc.invalidateQueries({ queryKey: ["memory-proposals"] });
     },
   });
 
@@ -287,7 +297,10 @@ export function ChatWorkbench() {
                   <button
                     type="button"
                     title="永久删除（销毁容器并删除工作区）"
-                    onClick={() => deleteMut.mutate(s.id)}
+                    onClick={() => {
+                      setFlushMemoryBeforeDelete(true);
+                      setDeleteTargetId(s.id);
+                    }}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#64748B] transition hover:bg-[#FFF1F2] hover:text-[#BE123C]"
                   >
                     <Trash2 className="h-3 w-3" />
@@ -591,6 +604,64 @@ export function ChatWorkbench() {
         onClose={() => setCreateOpen(false)}
         onCreated={(s) => setActiveSessionId(s.id)}
       />
+
+      {deleteTargetId && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#141923]/30 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleteMut.isPending) setDeleteTargetId(null);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] p-5 shadow-[0_16px_48px_rgba(15,23,42,0.14)]">
+            <h3 className="text-sm font-semibold text-[#141923]">删除会话</h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#5C6676]">
+              确认永久删除会话 <span className="font-mono text-[#141923]">{deleteTargetId}</span>？容器与工作区文件将被清理且不可恢复。
+            </p>
+            <label className="mt-3.5 flex cursor-pointer items-start gap-2 rounded-lg border border-[#DCE5F2] bg-[#F8FAFC] p-3 text-xs text-[#141923]">
+              <input
+                type="checkbox"
+                checked={flushMemoryBeforeDelete}
+                onChange={(e) => setFlushMemoryBeforeDelete(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-[#CBD4E1] text-[#1D4ED8] focus:ring-[#1D4ED8]"
+              />
+              <span>
+                <span className="font-medium">删除前先提取本会话尚未保存的长期记忆</span>
+                <span className="mt-0.5 block text-[11px] text-[#64748B]">
+                  由后台 Memory Scribe 异步收尾，高风险/结构化条目将进入「家庭记忆中心 → 待确认收件箱」
+                </span>
+              </span>
+            </label>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteMut.isPending}
+                onClick={() => setDeleteTargetId(null)}
+                className="rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#374151] transition hover:bg-[#F5F7F9]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deleteMut.isPending}
+                onClick={() =>
+                  deleteMut.mutate({
+                    id: deleteTargetId,
+                    flushMemory: flushMemoryBeforeDelete,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-[#BE123C] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#9F1239] disabled:opacity-50"
+              >
+                {deleteMut.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

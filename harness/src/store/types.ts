@@ -336,6 +336,7 @@ export interface PageResult<T> {
 // ==================== Family Long-Term Memory Types ====================
 
 export type MemoryDomain = "health" | "family_life" | "schedule" | "assets" | "kids" | "home" | (string & {});
+export type MemoryOrigin = "agent" | "scribe" | "dreaming";
 export type MemoryEntityType = "person" | "pet" | "asset" | "device" | "place" | "org";
 export type MemoryFactStatus = "active" | "superseded" | "retracted";
 export type MemoryReminderStatus = "active" | "done" | "snoozed" | "cancelled";
@@ -348,6 +349,11 @@ export type MemoryProposalStatus =
   | "edited_approved"
   | "rejected"
   | "clarifying";
+export type MemoryAutoLogStatus = "committed" | "reverted" | "merged" | "decayed";
+export type MemoryScribeTrigger = "compact" | "archive" | "delete" | "manual" | "dreaming_step0";
+export type MemoryScribeJobStatus = "pending" | "running" | "completed" | "failed" | "skipped";
+export type MemoryDreamingTrigger = "scheduled" | "catchup" | "manual";
+export type MemoryDreamingRunStatus = "running" | "completed" | "failed";
 export type MemoryOutboxOpType = "upsert_episode" | "delete_episode" | "sync_entity";
 export type MemoryOutboxStatus = "pending" | "synced" | "failed";
 
@@ -492,6 +498,9 @@ export interface MemoryProposalRecord {
   resolution_note: string | null;
   resolved_at: number | null;
   created_at: number;
+  origin: MemoryOrigin;
+  fingerprint: string | null;
+  idempotency_key: string | null;
 }
 
 export interface MemoryAutoLogRecord {
@@ -500,9 +509,71 @@ export interface MemoryAutoLogRecord {
   summary: string;
   domain: MemoryDomain;
   graphiti_episode_id: string | null;
-  status: "committed" | "reverted";
+  status: MemoryAutoLogStatus;
   created_at: number;
   reverted_at: number | null;
+  origin: MemoryOrigin;
+  idempotency_key: string | null;
+  merged_into_id: string | null;
+}
+
+export interface MemoryScribeJobResult {
+  proposals_created?: number;
+  auto_saved?: number;
+  skipped_reason?: string;
+  tokens_used?: number;
+}
+
+export interface MemoryScribeJobRecord {
+  id: string;
+  session_id: string;
+  conversation_id: string;
+  from_entry_id: number;
+  to_entry_id: number;
+  trigger: MemoryScribeTrigger;
+  status: MemoryScribeJobStatus;
+  scribe_conversation_id: string | null;
+  attempts: number;
+  result: MemoryScribeJobResult;
+  last_error: string | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export type MemoryDreamingActionType = "HARVEST" | "MERGE" | "DECAY" | "PROPOSE" | "SUMMARY";
+
+export interface MemoryDreamingAction {
+  type: MemoryDreamingActionType;
+  summary: string;
+  detail: Record<string, unknown>;
+  timestamp: number;
+}
+
+export interface MemoryDreamingStats {
+  sessions_harvested: number;
+  auto_logs_scanned: number;
+  episodes_scanned: number;
+  l0_merged: number;
+  l0_decayed: number;
+  proposals_created: number;
+  summaries_updated: number;
+  tokens_used: number;
+}
+
+export interface MemoryDreamingRunRecord {
+  id: string;
+  trigger: MemoryDreamingTrigger;
+  status: MemoryDreamingRunStatus;
+  window_start_at: number;
+  window_end_at: number;
+  stats: MemoryDreamingStats;
+  actions: MemoryDreamingAction[];
+  summary: string;
+  error: string | null;
+  heartbeat_at: number;
+  started_at: number;
+  finished_at: number | null;
 }
 
 export interface MemoryDistillationCursorRecord {

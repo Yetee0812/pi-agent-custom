@@ -16,29 +16,48 @@ import { createFamilyContextSection } from "../../memory/context-section.js";
 import { exportMemberMarkdown, type ExportFormat } from "../../memory/exporter.js";
 import type { MemoryRepository } from "../../store/memory-repository.js";
 import type {
+  MemoryAutoLogRecord,
   MemoryDomain,
+  MemoryOrigin,
   MemoryProposalAction,
   MemoryProposalKind,
   MemoryProposalRecord,
   MemoryProposalRiskLevel,
-  SessionRecord,
 } from "../../store/types.js";
+
+export interface MemoryCallerContext {
+  origin: MemoryOrigin;
+  sessionId: string;
+  sessionExists: boolean;
+  sessionActive: boolean;
+  workspaceDir?: string;
+}
 
 export interface FamilyMemoryExtensionContext {
   config: MemoryConfig;
   memoryRepo: MemoryRepository;
   memoryClient: MemoryServiceClient;
-  resolveSessionByConversation(conversationId: string): Promise<SessionRecord | undefined>;
+  resolveCallerContext(conversationId: string): Promise<MemoryCallerContext>;
   onProposalsCreated(info: {
     sessionId: string;
     batchId: string;
     proposals: MemoryProposalRecord[];
-    source: "tool" | "distiller";
+    origin: MemoryOrigin;
+    sessionExists: boolean;
+    sessionActive: boolean;
+  }): Promise<void>;
+  onAutoSaved(info: {
+    sessionId: string;
+    logs: MemoryAutoLogRecord[];
+    origin: MemoryOrigin;
+    sessionExists: boolean;
+    sessionActive: boolean;
   }): Promise<void>;
   getTodayDate?: () => string;
 }
 
 const VALID_DOMAINS = ["health", "family_life", "schedule", "assets", "kids", "home"] as const;
+const L0_ALLOWED_DOMAINS = new Set<string>(["family_life", "kids", "home"]);
 
 export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): Extension {
   const familyContextSection = createFamilyContextSection({
@@ -467,11 +486,222 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
     },
   });
 
-  // 5. memory_propose
+  // 5. memory_remember (L0 daily preferences/trivia direct commit with server-side redline downgrade)
+  const memoryRememberTool = defineTool({
+    name: "memory_remember",
+    description:
+      "Directly record low-risk daily family preferences, hobbies, kids' anecdotes, or casual home notes (L0) into Graphiti with an undoable capsule. Allowed domains: 'family_life' | 'kids' | 'home'. High-risk domains ('health', 'assets', 'schedule') or low confidence are automatically downgraded to L1 confirmation proposals on the server.",
+    parameters: obj({
+      domain: str({
+        description:
+          "Target domain: 'family_life' | 'kids' | 'home'. (Health, assets, or schedule items will automatically be routed to L1 confirmation.)",
+      }),
+      summary: str({ description: "Concise, self-contained Chinese memory statement using canonical names" }),
+      member: opt(
+        str({ description: "Optional member entity_id, canonical name, or alias" }),
+      ),
+      confidence: opt(num({ description: "Confidence score between 0 and 1 (default 0.92)" })),
+    }),
+    async execute(args, api) {
+      const caller = await ctx.resolveCallerContext(String(api.conversationId));
+      const summary = args.summary.trim();
+      if (!summary) {
+        return {
+          isError: true,
+          output: [{ type: "text", text: "summary must be non-empty" }],
+        };
+      }
+
+      const domain = args.domain.trim() as MemoryDomain;
+      const confidence = typeof args.confidence === "number" ? args.confidence : 0.92;
+      const idemKey = api.callId ? `remember:${String(api.callId)}` : null;
+
+      // Server-side idempotency guard against durable task replay
+      if (idemKey) {
+        const existingLog = await ctx.memoryRepo.findAutoLogByIdempotencyKey(idemKey);
+        if (existingLog) {
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Already remembered (idempotent replay): ${existingLog.summary} (auto_log_id=${existingLog.id})`,
+              },
+            ],
+            details: { duplicate: true, auto_log: existingLog } as unknown as JsonValue,
+          };
+        }
+      }
+
+      const resolvedEntity = args.member
+        ? await ctx.memoryRepo.resolveEntityByNameOrAlias(args.member)
+        : undefined;
+
+      const eligibleForL0 =
+        ctx.config.auto_commit_l0 &&
+        L0_ALLOWED_DOMAINS.has(domain) &&
+        confidence >= ctx.config.l0_confidence_threshold;
+
+      // Strict server-side redline / confidence gate: downgrade to L1 confirmation card!
+      if (!eligibleForL0) {
+        const reason = !L0_ALLOWED_DOMAINS.has(domain)
+          ? `domain "${domain}" requires L1 human confirmation`
+          : !ctx.config.auto_commit_l0
+            ? "auto_commit_l0 is disabled"
+            : `confidence ${confidence} < threshold ${ctx.config.l0_confidence_threshold}`;
+
+        const factKey = `${domain}:${summary.slice(0, 28)}`;
+        const proposedPayload: Record<string, unknown> = {
+          category: domain === "health" ? "health_note" : domain === "assets" ? "asset_note" : "preference",
+          fact_key: factKey,
+          is_redline: domain === "health" || domain === "assets",
+          downgraded_from_remember: true,
+          ...(resolvedEntity
+            ? { entity_id: resolvedEntity.id, entity_name: resolvedEntity.canonical_name }
+            : args.member
+              ? { entity_name: args.member }
+              : {}),
+        };
+
+        const batchRes = await ctx.memoryRepo.createProposalBatch(
+          caller.sessionId,
+          [
+            {
+              kind: "fact",
+              action: "create",
+              domain,
+              risk_level: confidence < 0.8 ? "L1_ambiguous" : "L1_high",
+              title: summary.slice(0, 40),
+              summary,
+              target_entity_id: resolvedEntity?.id ?? null,
+              existing_snapshot: null,
+              proposed_payload: proposedPayload,
+              clarification_question:
+                confidence < 0.8 ? `请问这条记录是否准确：「${summary}」？` : null,
+              confidence,
+              origin: caller.origin,
+              idempotency_key: idemKey ? `propose_downgrade:${idemKey}` : null,
+            },
+          ],
+          {
+            origin: caller.origin,
+            rejectedCooldownDays: ctx.config.rejected_cooldown_days,
+          },
+        );
+
+        if (batchRes.proposals.length > 0) {
+          await ctx.onProposalsCreated({
+            sessionId: caller.sessionId,
+            batchId: batchRes.batch_id,
+            proposals: batchRes.proposals,
+            origin: caller.origin,
+            sessionExists: caller.sessionExists,
+            sessionActive: caller.sessionActive,
+          });
+        }
+
+        const dedupNote =
+          batchRes.skipped_duplicates.length > 0
+            ? ` (deduplicated against existing proposal ${batchRes.skipped_duplicates[0]!.existing_proposal_id})`
+            : batchRes.skipped_rejected.length > 0
+              ? " (skipped: previously rejected by user within cooldown window)"
+              : "";
+
+        return {
+          output: [
+            {
+              type: "text",
+              text: `Downgraded to L1 confirmation proposal because ${reason}${dedupNote}.${
+                batchRes.proposals[0] ? ` (proposal_id=${batchRes.proposals[0].id})` : ""
+              }`,
+            },
+          ],
+          details: {
+            downgraded_to_l1: true,
+            reason,
+            batch_id: batchRes.batch_id,
+            proposals: batchRes.proposals,
+            skipped_duplicates: batchRes.skipped_duplicates,
+            skipped_rejected: batchRes.skipped_rejected,
+          } as unknown as JsonValue,
+        };
+      }
+
+      // Eligible L0: direct write to Graphiti (with Outbox fallback if offline) + memory_auto_logs
+      const fullSummary =
+        resolvedEntity && !summary.includes(resolvedEntity.canonical_name)
+          ? `${resolvedEntity.canonical_name}：${summary}`
+          : summary;
+
+      let episodeUuid: string | null = null;
+      let needsOutbox = false;
+      if (ctx.memoryClient.isEnabled()) {
+        try {
+          const roster = await ctx.memoryRepo.buildEntityRoster();
+          const epRes = await ctx.memoryClient.addEpisode({
+            name: `l0_${caller.origin}_${Date.now()}`,
+            type: "text",
+            body: fullSummary,
+            source_description: `l0_${caller.origin}:${domain}`,
+            reference_time: new Date().toISOString(),
+            entity_roster: roster,
+          });
+          episodeUuid = epRes.episode_uuid || null;
+        } catch {
+          needsOutbox = true;
+        }
+      }
+
+      const log = await ctx.memoryRepo.createAutoLog({
+        session_id: caller.sessionId,
+        summary: fullSummary,
+        domain,
+        graphiti_episode_id: episodeUuid,
+        origin: caller.origin,
+        idempotency_key: idemKey,
+      });
+
+      if (needsOutbox) {
+        await ctx.memoryRepo.enqueueOutbox("upsert_episode", {
+          name: `l0_${log.id}`,
+          type: "text",
+          body: fullSummary,
+          source_description: `l0_${caller.origin}:${domain}`,
+          reference_time: new Date().toISOString(),
+          auto_log_id: log.id,
+        });
+      }
+
+      await ctx.onAutoSaved({
+        sessionId: caller.sessionId,
+        logs: [log],
+        origin: caller.origin,
+        sessionExists: caller.sessionExists,
+        sessionActive: caller.sessionActive,
+      });
+
+      return {
+        output: [
+          {
+            type: "text",
+            text: `Remembered L0 memory (${domain}): ${fullSummary} (auto_log_id=${log.id}${
+              episodeUuid ? `, graphiti_episode_id=${episodeUuid}` : needsOutbox ? ", queued_in_outbox=true" : ""
+            })`,
+          },
+        ],
+        details: {
+          downgraded_to_l1: false,
+          auto_log: log,
+          queued_in_outbox: needsOutbox,
+        } as unknown as JsonValue,
+      };
+    },
+  });
+
+  // 6. memory_propose (L1 structured proposals with server-side fingerprint dedup & idempotency)
   const memoryProposeTool = defineTool({
     name: "memory_propose",
     description:
-      "Submit structured family memory proposals (entities, relations, facts/redlines, medical visits/episodes, lab metrics, reminders) into the non-blocking confirmation card for user review & approval. Automatically detects conflicts with existing active facts.",
+      "Submit structured family memory proposals (entities, relations, facts/redlines, medical visits/episodes, lab metrics, reminders) into the non-blocking confirmation card for user review & approval. Automatically detects conflicts with existing active facts and deduplicates against pending/recently rejected proposals.",
     parameters: obj({
       proposals: arr(
         obj({
@@ -495,10 +725,9 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
         }),
       ),
     }),
-    replay: "safe",
     async execute(args, api) {
-      const session = await ctx.resolveSessionByConversation(String(api.conversationId));
-      const sessionId = session?.id ?? `conv_${String(api.conversationId)}`;
+      const caller = await ctx.resolveCallerContext(String(api.conversationId));
+      const sessionId = caller.sessionId;
       if (!args.proposals || args.proposals.length === 0) {
         return {
           isError: true,
@@ -518,9 +747,12 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
         proposed_payload: Record<string, unknown>;
         clarification_question: string | null;
         confidence: number;
+        origin: MemoryOrigin;
+        idempotency_key: string | null;
       }> = [];
 
-      for (const raw of args.proposals) {
+      for (let idx = 0; idx < args.proposals.length; idx++) {
+        const raw = args.proposals[idx]!;
         let parsedPayload: Record<string, unknown> = {};
         try {
           const p = JSON.parse(raw.payload_json);
@@ -590,36 +822,62 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
           proposed_payload: parsedPayload,
           clarification_question: raw.clarification_question ?? null,
           confidence: raw.confidence ?? 0.9,
+          origin: caller.origin,
+          idempotency_key: api.callId ? `propose:${String(api.callId)}:${idx}` : null,
         });
       }
 
-      const { batch_id, proposals } = await ctx.memoryRepo.createProposalBatch(sessionId, prepared);
+      const { batch_id, proposals, skipped_duplicates, skipped_rejected } =
+        await ctx.memoryRepo.createProposalBatch(sessionId, prepared, {
+          origin: caller.origin,
+          rejectedCooldownDays: ctx.config.rejected_cooldown_days,
+        });
 
-      await ctx.onProposalsCreated({
-        sessionId,
-        batchId: batch_id,
-        proposals,
-        source: "tool",
-      });
+      if (proposals.length > 0) {
+        await ctx.onProposalsCreated({
+          sessionId,
+          batchId: batch_id,
+          proposals,
+          origin: caller.origin,
+          sessionExists: caller.sessionExists,
+          sessionActive: caller.sessionActive,
+        });
+      }
 
       const summaryLines = proposals.map(
         (p) =>
           `- [${p.risk_level}] (${p.kind}/${p.action}) ${p.title}: ${p.summary} (proposal_id=${p.id})`,
       );
+      for (const dup of skipped_duplicates) {
+        summaryLines.push(
+          `- [SKIPPED:${dup.reason}] ${dup.title} (existing proposal_id=${dup.existing_proposal_id})`,
+        );
+      }
+      for (const rej of skipped_rejected) {
+        summaryLines.push(
+          `- [SKIPPED:rejected_cooldown] ${rej.title} (previously rejected proposal_id=${rej.rejected_proposal_id})`,
+        );
+      }
 
       return {
         output: [
           {
             type: "text",
-            text: `Submitted ${proposals.length} memory proposal(s) to the confirmation card (batch_id=${batch_id}):\n${summaryLines.join("\n")}`,
+            text: `Submitted ${proposals.length} new memory proposal(s), skipped ${skipped_duplicates.length} duplicate(s) and ${skipped_rejected.length} recently rejected item(s) (batch_id=${batch_id}):\n${summaryLines.join("\n")}`,
           },
         ],
-        details: { batch_id, count: proposals.length, proposals } as unknown as JsonValue,
+        details: {
+          batch_id,
+          count: proposals.length,
+          proposals,
+          skipped_duplicates,
+          skipped_rejected,
+        } as unknown as JsonValue,
       };
     },
   });
 
-  // 6. memory_export_markdown
+  // 7. memory_export_markdown
   const memoryExportMarkdownTool = defineTool({
     name: "memory_export_markdown",
     description:
@@ -653,9 +911,9 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
 
       let workspacePath: string | null = null;
       if (args.save_to_workspace) {
-        const session = await ctx.resolveSessionByConversation(String(api.conversationId));
-        if (session) {
-          const exportsDir = path.join(session.workspace_dir, "exports");
+        const caller = await ctx.resolveCallerContext(String(api.conversationId));
+        if (caller.workspaceDir) {
+          const exportsDir = path.join(caller.workspaceDir, "exports");
           fs.mkdirSync(exportsDir, { recursive: true });
           const fullHostPath = path.join(exportsDir, exported.filename);
           fs.writeFileSync(fullHostPath, exported.markdown, "utf8");
@@ -694,6 +952,7 @@ export function createFamilyMemoryExtension(ctx: FamilyMemoryExtensionContext): 
       memoryMemberDossierTool,
       memoryMetricsQueryTool,
       memoryRemindersListTool,
+      memoryRememberTool,
       memoryProposeTool,
       memoryExportMarkdownTool,
     ],

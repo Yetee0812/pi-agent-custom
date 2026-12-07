@@ -130,21 +130,43 @@ export const OffloadingConfigSchema = z.object({
   tail_lines: z.number().int().positive().default(40),
 });
 
-export const MemoryConfigSchema = z.object({
+const MemoryConfigInnerSchema = z.object({
   enabled: z.boolean().default(false),
   service_url: z.string().url().default("http://127.0.0.1:8100"),
   service_token: z.string().optional(),
-  request_timeout_ms: z.number().int().positive().default(15_000),
-  auto_distill_on_idle: z.boolean().default(true),
-  auto_distill_before_compact: z.boolean().default(true),
-  distill_debounce_ms: z.number().int().nonnegative().default(3_000),
-  distill_model_tier: z.enum(["lite", "pro", "max"]).default("lite"),
-  distill_model_ref: z.string().optional(),
+  request_timeout_ms: z.number().int().positive().default(90_000),
+  scribe_on_compact: z.boolean().default(true),
+  scribe_on_archive: z.boolean().default(true),
+  scribe_model_tier: z.enum(["lite", "pro", "max"]).default("lite"),
+  scribe_model_ref: z.string().optional(),
+  scribe_max_turns: z.number().int().positive().max(15).default(8),
+  scribe_timeout_ms: z.number().int().positive().default(120_000),
+  rejected_cooldown_days: z.number().int().nonnegative().default(90),
   auto_commit_l0: z.boolean().default(true),
   l0_confidence_threshold: z.number().min(0.5).max(1).default(0.85),
   outbox_poll_interval_ms: z.number().int().positive().default(5_000),
   max_context_tokens: z.number().int().positive().default(800),
+  dreaming_enabled: z.boolean().default(true),
+  dreaming_hour_local: z.number().int().min(0).max(23).default(3),
+  dreaming_model_tier: z.enum(["lite", "pro", "max"]).default("pro"),
+  dreaming_model_ref: z.string().optional(),
 });
+
+export const MemoryConfigSchema = z.preprocess((raw) => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+  // Backwards-compatible mapping from v1 distillation keys
+  if (obj.scribe_on_compact === undefined && obj.auto_distill_before_compact !== undefined) {
+    obj.scribe_on_compact = obj.auto_distill_before_compact;
+  }
+  if (obj.scribe_model_tier === undefined && obj.distill_model_tier !== undefined) {
+    obj.scribe_model_tier = obj.distill_model_tier;
+  }
+  if (obj.scribe_model_ref === undefined && obj.distill_model_ref !== undefined) {
+    obj.scribe_model_ref = obj.distill_model_ref;
+  }
+  return obj;
+}, MemoryConfigInnerSchema);
 
 export const HarnessConfigSchema = z.object({
   server: z

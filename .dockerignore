@@ -13,7 +13,6 @@ data
 bin
 web
 memory-service
-skills
 docs
 .git
 .claude

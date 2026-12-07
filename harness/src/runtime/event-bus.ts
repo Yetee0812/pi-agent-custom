@@ -20,14 +20,60 @@ export interface InFlightCompactionStatus {
   updated_at: number;
 }
 
+export interface GlobalMemoryEvent {
+  type: "memory.proposals_created" | "memory.auto_saved" | "memory.dreaming_completed";
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
+export type GlobalStreamListener = (event: GlobalMemoryEvent) => void;
+
 /**
  * In-memory pub/sub for SSE subscribers plus current in-flight generation & compaction snapshots
  * (used to send `agent.message_snapshot` / `session.compaction_status` on SSE reconnect).
  */
 export class SessionEventBus {
   private readonly listeners = new Map<string, Set<SessionStreamListener>>();
+  private readonly globalListeners = new Set<GlobalStreamListener>();
   private readonly snapshots = new Map<string, InFlightMessageSnapshot>();
   private readonly compactionStatuses = new Map<string, InFlightCompactionStatus>();
+
+  subscribeGlobal(listener: GlobalStreamListener): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
+  publishGlobal(event: GlobalMemoryEvent): void {
+    for (const listener of this.globalListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+    // Also notify active session SSE listeners as ephemeral inbox refresh signal
+    for (const [sessionId, set] of this.listeners.entries()) {
+      const env: StreamEnvelope = {
+        persisted: false,
+        event: {
+          session_id: sessionId,
+          thread_id: sessionId,
+          type: "memory.distillation_status",
+          payload: { active: false, global_event: event.type, ...event.payload },
+          created_at: event.created_at,
+        },
+      };
+      for (const listener of set) {
+        try {
+          listener(env);
+        } catch {
+          // ignore subscriber errors
+        }
+      }
+    }
+  }
 
   subscribe(sessionId: string, listener: SessionStreamListener): () => void {
     let set = this.listeners.get(sessionId);

@@ -4,11 +4,15 @@ import {
   Bell,
   Brain,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Download,
   HeartPulse,
   Inbox,
   Loader2,
+  Moon,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -19,6 +23,7 @@ import {
 import { useMemo, useState } from "react";
 import { api } from "../api/client";
 import type { MemoryEntityRecord, MemoryProposalRecord, MemoryReminderRecord } from "../api/types";
+import { KnowledgeGraphCanvas } from "./KnowledgeGraphCanvas";
 import { MemoryProposalCard } from "./MemoryProposalCard";
 import { MetricsChart } from "./MetricsChart";
 
@@ -54,6 +59,8 @@ export function MemoryHubPage() {
   const [subTab, setSubTab] = useState<HubSubTab>("inbox");
   const [selectedEntityId, setSelectedEntityId] = useState<string>("");
   const [selectedMetricKey, setSelectedMetricKey] = useState<string>("");
+  const [selectedDreamRunId, setSelectedDreamRunId] = useState<string>("");
+  const [dreamActionsExpanded, setDreamActionsExpanded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Add Member form state
@@ -95,6 +102,52 @@ export function MemoryHubPage() {
     queryKey: ["memory-reminders"],
     queryFn: () => api.listMemoryReminders("active"),
     refetchInterval: 30_000,
+  });
+
+  const sessionsQ = useQuery({
+    queryKey: ["sessions"],
+    queryFn: () => api.listSessions(),
+    refetchInterval: 30_000,
+  });
+
+  const dreamingRunsQ = useQuery({
+    queryKey: ["memory-dreaming-runs"],
+    queryFn: () => api.listMemoryDreamingRuns(15),
+    enabled: subTab === "graph",
+    refetchInterval: 20_000,
+  });
+
+  const graphOverviewQ = useQuery({
+    queryKey: ["memory-graph-overview"],
+    queryFn: () => api.getMemoryGraphOverview(200),
+    enabled: subTab === "graph" && Boolean(overviewQ.data?.graph_health.graph_ready),
+    refetchInterval: 15_000,
+  });
+
+  const existingSessionIds = useMemo(
+    () => new Set((sessionsQ.data?.items ?? []).map((s) => s.id)),
+    [sessionsQ.data?.items],
+  );
+
+  const runDreamingMut = useMutation({
+    mutationFn: () => api.runMemoryDreaming(),
+    onSuccess: (res) => {
+      if (res.accepted && res.run) {
+        setSelectedDreamRunId(res.run.id);
+        setDreamActionsExpanded(true);
+        setNotice(`Dreaming 睡眠巩固完成：${res.run.summary}`);
+      } else {
+        setNotice("Dreaming 正在运行中，已跳过重复触发");
+      }
+      setTimeout(() => setNotice(null), 5000);
+      void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+      void qc.invalidateQueries({ queryKey: ["memory-proposals"] });
+      void qc.invalidateQueries({ queryKey: ["memory-dreaming-runs"] });
+    },
+    onError: (err) => {
+      setNotice(err instanceof Error ? `Dreaming 执行失败：${err.message}` : "Dreaming 执行失败");
+      setTimeout(() => setNotice(null), 5000);
+    },
   });
 
   const overview = overviewQ.data;
@@ -399,6 +452,7 @@ export function MemoryHubPage() {
                     batchId={batchId}
                     proposals={list}
                     entities={entities}
+                    existingSessionIds={existingSessionIds}
                   />
                 ))
               )}
@@ -1143,43 +1197,246 @@ export function MemoryHubPage() {
                 </div>
               </div>
 
+              {/* Interactive Cytoscape.js Knowledge Graph Canvas */}
+              <KnowledgeGraphCanvas
+                nodes={graphOverviewQ.data?.nodes ?? []}
+                edges={graphOverviewQ.data?.edges ?? []}
+                isLoading={graphOverviewQ.isLoading}
+                isFetching={graphOverviewQ.isFetching}
+                graphReady={Boolean(overview?.graph_health.graph_ready)}
+                onRefresh={() => {
+                  void graphOverviewQ.refetch();
+                  void qc.invalidateQueries({ queryKey: ["memory-overview"] });
+                }}
+              />
+
+              {/* Dreaming Sleep-Time Consolidation Console */}
+              {(() => {
+                const runs = dreamingRunsQ.data?.items ?? (overview?.latest_dreaming_run ? [overview.latest_dreaming_run] : []);
+                const activeRun =
+                  runs.find((r) => r.id === selectedDreamRunId) ?? runs[0] ?? null;
+                const ACTION_BADGE: Record<string, string> = {
+                  HARVEST: "bg-[#EEF3FC] text-[#1D4ED8]",
+                  MERGE: "bg-[#ECFDF5] text-[#0F766E]",
+                  DECAY: "bg-[#FEF3C7] text-[#92400E]",
+                  PROPOSE: "bg-[#F5F3FF] text-[#6D28D9]",
+                  SUMMARY: "bg-[#F1F5F9] text-[#475569]",
+                };
+                return (
+                  <div className="rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Moon className="h-4 w-4 text-[#6D28D9]" />
+                        <div>
+                          <h3 className="text-xs font-semibold text-[#141923]">
+                            Dreaming 离线记忆巩固控制台（Mem0 风格睡眠整理）
+                          </h3>
+                          <p className="text-[11px] text-[#64748B]">
+                            计划时间：每日 {String(overview?.dreaming_hour_local ?? 3).padStart(2, "0")}:00（支持休眠唤醒补跑与单飞互斥锁） ·{" "}
+                            {overview?.dreaming_enabled === false ? "已关闭" : "已启用"}
+                            {typeof overview?.scribe_jobs_pending === "number" &&
+                            overview.scribe_jobs_pending > 0
+                              ? ` · 待处理 Scribe 队列 ${overview.scribe_jobs_pending}`
+                              : ""}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={runDreamingMut.isPending}
+                        onClick={() => runDreamingMut.mutate()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#6D28D9] px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-[#5B21B6] disabled:opacity-50"
+                      >
+                        {runDreamingMut.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5" />
+                        )}
+                        立即执行 Dreaming
+                      </button>
+                    </div>
+
+                    {activeRun ? (
+                      <div className="mt-3.5 space-y-3 border-t border-[#EDF1F5] pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-semibold ${
+                                activeRun.status === "completed"
+                                  ? "bg-[#DCFCE7] text-[#166534]"
+                                  : activeRun.status === "running"
+                                    ? "bg-[#EFF6FF] text-[#1D4ED8]"
+                                    : "bg-[#FFF1F2] text-[#BE123C]"
+                              }`}
+                            >
+                              {activeRun.status}
+                            </span>
+                            <span className="rounded bg-[#F1F5F9] px-1.5 py-0.5 text-[#475569]">
+                              触发：{activeRun.trigger}
+                            </span>
+                            <span className="font-mono text-[#64748B]">
+                              {new Date(activeRun.started_at).toLocaleString()}
+                            </span>
+                            {activeRun.stats.tokens_used > 0 && (
+                              <span className="font-mono text-[#64748B]">
+                                · {activeRun.stats.tokens_used.toLocaleString()} tok
+                              </span>
+                            )}
+                          </div>
+                          {runs.length > 1 && (
+                            <select
+                              value={activeRun.id}
+                              onChange={(e) => setSelectedDreamRunId(e.target.value)}
+                              className="rounded border border-[#CBD4E1] bg-white px-2 py-0.5 text-[11px] text-[#374151]"
+                            >
+                              {runs.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {new Date(r.started_at).toLocaleString()} ({r.trigger} · {r.status})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        <p className="rounded-lg border border-[#EDE9FE] bg-[#FAF5FF] px-3 py-2 text-xs leading-relaxed text-[#4C1D95]">
+                          {activeRun.summary || "（无简报内容）"}
+                        </p>
+
+                        <div className="grid grid-cols-2 gap-2 text-center sm:grid-cols-5">
+                          <div className="rounded-lg bg-[#F8FAFC] p-2">
+                            <div className="font-mono text-sm font-semibold text-[#1D4ED8]">
+                              {activeRun.stats.sessions_harvested}
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">兜底会话</div>
+                          </div>
+                          <div className="rounded-lg bg-[#F8FAFC] p-2">
+                            <div className="font-mono text-sm font-semibold text-[#0F766E]">
+                              {activeRun.stats.l0_merged}
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">L0 合并</div>
+                          </div>
+                          <div className="rounded-lg bg-[#F8FAFC] p-2">
+                            <div className="font-mono text-sm font-semibold text-[#B45309]">
+                              {activeRun.stats.l0_decayed}
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">过期衰减</div>
+                          </div>
+                          <div className="rounded-lg bg-[#F8FAFC] p-2">
+                            <div className="font-mono text-sm font-semibold text-[#6D28D9]">
+                              {activeRun.stats.proposals_created}
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">新建 L1 提案</div>
+                          </div>
+                          <div className="rounded-lg bg-[#F8FAFC] p-2">
+                            <div className="font-mono text-sm font-semibold text-[#374151]">
+                              {activeRun.stats.summaries_updated}
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">摘要保鲜</div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setDreamActionsExpanded((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline"
+                          >
+                            {dreamActionsExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            查看动作明细（{activeRun.actions.length} 条 HARVEST / MERGE / DECAY / PROPOSE / SUMMARY）
+                          </button>
+
+                          {dreamActionsExpanded && (
+                            <div className="mt-2 space-y-1.5 rounded-lg border border-[#E2E7EE] bg-[#FAFBFD] p-2.5">
+                              {activeRun.actions.length === 0 ? (
+                                <p className="text-[11px] text-[#64748B]">本次运行无具体变更动作。</p>
+                              ) : (
+                                activeRun.actions.map((act, idx) => (
+                                  <div
+                                    key={`${activeRun.id}_act_${idx}`}
+                                    className="flex items-start gap-2 rounded bg-white px-2.5 py-1.5 text-xs"
+                                  >
+                                    <span
+                                      className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                        ACTION_BADGE[act.type] ?? "bg-[#F1F5F9] text-[#475569]"
+                                      }`}
+                                    >
+                                      {act.type}
+                                    </span>
+                                    <div className="min-w-0 flex-1 text-[#141923]">
+                                      <div>{act.summary}</div>
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="mt-3 text-xs text-[#64748B]">
+                        尚未运行过 Dreaming 睡眠巩固。系统将在每日{" "}
+                        {String(overview?.dreaming_hour_local ?? 3).padStart(2, "0")}:00 自动运行，也可点击右上角「立即执行 Dreaming」手动整理。
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="rounded-xl border border-[#DCE2EA] bg-[#FFFFFF] p-4">
                 <h3 className="text-xs font-semibold text-[#141923]">近期 L0 自动入库记录（支持一键撤回）</h3>
                 {!overview || overview.recent_auto_logs.length === 0 ? (
                   <p className="mt-2 text-xs text-[#64748B]">暂无 L0 自动记录。</p>
                 ) : (
                   <div className="mt-2.5 divide-y divide-[#EDF1F5]">
-                    {overview.recent_auto_logs.map((log) => (
-                      <div key={log.id} className="flex items-center justify-between gap-3 py-2 text-xs">
-                        <div className="min-w-0 flex-1">
-                          <span className="mr-2 rounded bg-[#F1F5F9] px-1.5 py-0.5 text-[10px] text-[#5C6676]">
-                            {log.domain}
-                          </span>
-                          <span
-                            className={
-                              log.status === "reverted"
-                                ? "text-[#94A3B8] line-through"
-                                : "text-[#141923]"
-                            }
-                          >
-                            {log.summary}
-                          </span>
+                    {overview.recent_auto_logs.map((log) => {
+                      const inactive = log.status !== "committed";
+                      const statusLabel =
+                        log.status === "reverted"
+                          ? "已撤回"
+                          : log.status === "merged"
+                            ? "已合并"
+                            : log.status === "decayed"
+                              ? "已衰减过期"
+                              : null;
+                      const originLabel =
+                        log.origin === "dreaming"
+                          ? "Dreaming"
+                          : log.origin === "scribe"
+                            ? "Scribe"
+                            : "Agent";
+                      return (
+                        <div key={log.id} className="flex items-center justify-between gap-3 py-2 text-xs">
+                          <div className="min-w-0 flex-1">
+                            <span className="mr-1.5 rounded bg-[#F1F5F9] px-1.5 py-0.5 text-[10px] text-[#5C6676]">
+                              {log.domain}
+                            </span>
+                            <span className="mr-1.5 rounded bg-[#EEF3FC] px-1.5 py-0.5 text-[10px] text-[#1D4ED8]">
+                              {originLabel}
+                            </span>
+                            <span className={inactive ? "text-[#94A3B8] line-through" : "text-[#141923]"}>
+                              {log.summary}
+                            </span>
+                          </div>
+                          {statusLabel ? (
+                            <span className="shrink-0 text-[10px] text-[#94A3B8]">{statusLabel}</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={revertAutoMut.isPending}
+                              onClick={() => revertAutoMut.mutate(log.id)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 text-[11px] font-medium text-[#BE123C] hover:bg-[#FFE4E6]"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              撤回
+                            </button>
+                          )}
                         </div>
-                        {log.status === "reverted" ? (
-                          <span className="text-[10px] text-[#94A3B8]">已撤回</span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={revertAutoMut.isPending}
-                            onClick={() => revertAutoMut.mutate(log.id)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 text-[11px] font-medium text-[#BE123C] hover:bg-[#FFE4E6]"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            撤回
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

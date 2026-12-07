@@ -331,7 +331,10 @@ CREATE TABLE IF NOT EXISTS memory_proposals (
   status TEXT NOT NULL DEFAULT 'pending',
   resolution_note TEXT,
   resolved_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'agent',
+  fingerprint TEXT,
+  idempotency_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mem_proposals_status ON memory_proposals(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mem_proposals_session ON memory_proposals(session_id, batch_id);
@@ -344,7 +347,10 @@ CREATE TABLE IF NOT EXISTS memory_auto_logs (
   graphiti_episode_id TEXT,
   status TEXT NOT NULL DEFAULT 'committed',
   created_at INTEGER NOT NULL,
-  reverted_at INTEGER
+  reverted_at INTEGER,
+  origin TEXT NOT NULL DEFAULT 'agent',
+  idempotency_key TEXT,
+  merged_into_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mem_auto_logs_session ON memory_auto_logs(session_id, created_at DESC);
 
@@ -355,6 +361,42 @@ CREATE TABLE IF NOT EXISTS memory_distillation_cursors (
   status TEXT NOT NULL DEFAULT 'idle',
   last_error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS memory_scribe_jobs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  from_entry_id INTEGER NOT NULL,
+  to_entry_id INTEGER NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  scribe_conversation_id TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  result_json TEXT NOT NULL DEFAULT '{}',
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER,
+  UNIQUE(session_id, to_entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_scribe_jobs_status ON memory_scribe_jobs(status, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_mem_scribe_jobs_scribe_conv ON memory_scribe_jobs(scribe_conversation_id) WHERE scribe_conversation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS memory_dreaming_runs (
+  id TEXT PRIMARY KEY,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  window_start_at INTEGER NOT NULL,
+  window_end_at INTEGER NOT NULL,
+  stats_json TEXT NOT NULL DEFAULT '{}',
+  actions_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT,
+  heartbeat_at INTEGER NOT NULL,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_dreaming_runs_started ON memory_dreaming_runs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS memory_sync_outbox (
   id TEXT PRIMARY KEY,
@@ -379,6 +421,38 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
 );
 `;
 
+async function ensureColumn(
+  db: NodeSqliteDatabase,
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === column)) {
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+async function runIncrementalMigrations(db: NodeSqliteDatabase): Promise<void> {
+  // v2 memory columns on pre-existing v1 databases
+  await ensureColumn(db, "memory_proposals", "origin", "TEXT NOT NULL DEFAULT 'agent'");
+  await ensureColumn(db, "memory_proposals", "fingerprint", "TEXT");
+  await ensureColumn(db, "memory_proposals", "idempotency_key", "TEXT");
+
+  await ensureColumn(db, "memory_auto_logs", "origin", "TEXT NOT NULL DEFAULT 'agent'");
+  await ensureColumn(db, "memory_auto_logs", "idempotency_key", "TEXT");
+  await ensureColumn(db, "memory_auto_logs", "merged_into_id", "TEXT");
+
+  await db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_mem_proposals_fingerprint
+      ON memory_proposals(fingerprint, status, resolved_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_proposals_idem
+      ON memory_proposals(idempotency_key) WHERE idempotency_key IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_auto_logs_idem
+      ON memory_auto_logs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+  `);
+}
+
 /**
  * Opens a single SQLite WAL database shared between pi-durable (pi_ prefixed tables)
  * and the Harness control-plane tables.
@@ -392,6 +466,7 @@ export async function openSharedSqlite(
     ...options,
   });
   await db.exec(CONTROL_PLANE_DDL);
+  await runIncrementalMigrations(db);
   const piStorage = await SqliteStorage.open(db as SqliteDatabase, { prefix: "pi_" });
 
   return {

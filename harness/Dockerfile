@@ -24,6 +24,7 @@ COPY --from=ts-builder /app/package.json ./
 COPY --from=ts-builder /app/node_modules ./node_modules
 COPY --from=ts-builder /app/dist ./dist
 COPY --from=tool-server-builder /out ./bin
+COPY skills ./skills
 
 ENV NODE_ENV=production
 ENV HARNESS_HOST=0.0.0.0

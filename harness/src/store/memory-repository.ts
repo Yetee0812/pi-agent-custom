@@ -1,10 +1,17 @@
+import crypto from "node:crypto";
 import type { SqliteValue } from "@earendil-works/chord/sqlite";
 import type { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { newId } from "./repositories.js";
 import type {
   MemoryAutoLogRecord,
+  MemoryAutoLogStatus,
   MemoryDistillationCursorRecord,
   MemoryDomain,
+  MemoryDreamingAction,
+  MemoryDreamingRunRecord,
+  MemoryDreamingRunStatus,
+  MemoryDreamingStats,
+  MemoryDreamingTrigger,
   MemoryEntityRecord,
   MemoryEntityType,
   MemoryEpisodeRecord,
@@ -14,6 +21,7 @@ import type {
   MemoryMemberDossier,
   MemoryMetricRecord,
   MemoryMetricSeriesResult,
+  MemoryOrigin,
   MemoryOutboxOpType,
   MemoryOutboxStatus,
   MemoryProposalAction,
@@ -24,8 +32,85 @@ import type {
   MemoryRelationRecord,
   MemoryReminderRecord,
   MemoryReminderStatus,
+  MemoryScribeJobRecord,
+  MemoryScribeJobResult,
+  MemoryScribeJobStatus,
+  MemoryScribeTrigger,
   MemorySyncOutboxRecord,
 } from "./types.js";
+
+function normalizeFingerprintToken(raw: unknown): string {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s　]+/g, " ")
+    .replace(/[，。！？、；：""''（）【】()\[\],.!?;:'"-]+/g, "");
+}
+
+/**
+ * Computes a deterministic semantic deduplication fingerprint for a memory proposal:
+ * `sha256(kind | domain | entity_id_or_member | canonical_key_and_value)`
+ */
+export function computeProposalFingerprint(input: {
+  kind: MemoryProposalKind;
+  domain: string;
+  target_entity_id?: string | null;
+  title?: string;
+  summary?: string;
+  proposed_payload?: Record<string, unknown>;
+  explicit_fingerprint?: string | null;
+}): string {
+  if (input.explicit_fingerprint && input.explicit_fingerprint.trim().length > 0) {
+    return input.explicit_fingerprint.trim();
+  }
+  const payload = input.proposed_payload ?? {};
+  const entityKey = normalizeFingerprintToken(
+    input.target_entity_id ||
+      payload.entity_id ||
+      payload.entity_name ||
+      payload.canonical_name ||
+      "household",
+  );
+
+  let canonicalPart = "";
+  if (
+    typeof payload.trend_metric_key === "string" &&
+    typeof payload.latest_measured_at === "string"
+  ) {
+    canonicalPart = `trend:${normalizeFingerprintToken(payload.trend_metric_key)}|${payload.latest_measured_at.slice(0, 10)}`;
+  } else if (input.kind === "fact") {
+    const keyPart =
+      typeof payload.fact_key === "string" && payload.fact_key.trim()
+        ? normalizeFingerprintToken(payload.fact_key)
+        : normalizeFingerprintToken(input.summary || input.title);
+    const valuePart = normalizeFingerprintToken(
+      payload.dosage ?? payload.value ?? input.summary ?? input.title,
+    );
+    canonicalPart = `${keyPart}|${valuePart}`;
+  } else if (input.kind === "metric") {
+    const metricKey = normalizeFingerprintToken(payload.metric_key || input.title);
+    const measuredAt = String(payload.measured_at ?? "").slice(0, 10);
+    const valueNum = Number(payload.value_num ?? payload.value ?? 0);
+    canonicalPart = `${metricKey}|${measuredAt}|${Number.isFinite(valueNum) ? valueNum : 0}`;
+  } else if (input.kind === "reminder") {
+    const titlePart = normalizeFingerprintToken(input.title || input.summary);
+    const dueAt = String(payload.due_at ?? "").slice(0, 10);
+    canonicalPart = `${titlePart}|${dueAt}`;
+  } else if (input.kind === "entity") {
+    canonicalPart = normalizeFingerprintToken(
+      payload.canonical_name || payload.display_label || input.title,
+    );
+  } else if (input.kind === "relation") {
+    canonicalPart = `${normalizeFingerprintToken(payload.from_entity_id || entityKey)}|${normalizeFingerprintToken(payload.relation_type)}|${normalizeFingerprintToken(payload.to_entity_id)}`;
+  } else {
+    // episode
+    const occurred = String(payload.occurred_at ?? "").slice(0, 10);
+    canonicalPart = `${normalizeFingerprintToken(payload.event_type || "episode")}|${occurred}|${normalizeFingerprintToken(input.title || input.summary)}`;
+  }
+
+  const rawKey = `${input.kind}|${normalizeFingerprintToken(input.domain)}|${entityKey}|${canonicalPart}`;
+  return crypto.createHash("sha256").update(rawKey).digest("hex").slice(0, 32);
+}
 
 function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
@@ -1566,6 +1651,9 @@ export class MemoryRepository {
     resolution_note: string | null;
     resolved_at: number | null;
     created_at: number;
+    origin?: string | null;
+    fingerprint?: string | null;
+    idempotency_key?: string | null;
   }): MemoryProposalRecord {
     return {
       id: row.id,
@@ -1587,6 +1675,9 @@ export class MemoryRepository {
       resolution_note: row.resolution_note,
       resolved_at: row.resolved_at,
       created_at: row.created_at,
+      origin: ((row.origin as MemoryOrigin | undefined) ?? "agent"),
+      fingerprint: row.fingerprint ?? null,
+      idempotency_key: row.idempotency_key ?? null,
     };
   }
 
@@ -1605,24 +1696,125 @@ export class MemoryRepository {
       clarification_question?: string | null;
       confidence?: number;
       source_entry_range?: Record<string, unknown>;
+      origin?: MemoryOrigin;
+      fingerprint?: string | null;
+      idempotency_key?: string | null;
     }>,
-    batchId?: string,
-  ): Promise<{ batch_id: string; proposals: MemoryProposalRecord[] }> {
-    const resolvedBatchId = batchId ?? newId("pbat");
+    opts?:
+      | string
+      | {
+          batchId?: string;
+          origin?: MemoryOrigin;
+          rejectedCooldownDays?: number;
+        },
+  ): Promise<{
+    batch_id: string;
+    proposals: MemoryProposalRecord[];
+    skipped_duplicates: Array<{ title: string; existing_proposal_id: string; reason: "idempotency" | "pending_duplicate" }>;
+    skipped_rejected: Array<{ title: string; rejected_proposal_id: string }>;
+  }> {
+    const resolvedBatchId =
+      typeof opts === "string" ? opts : (opts?.batchId ?? newId("pbat"));
+    const defaultOrigin: MemoryOrigin =
+      typeof opts === "string" ? "agent" : (opts?.origin ?? "agent");
+    const cooldownDays =
+      typeof opts === "string" ? 90 : (opts?.rejectedCooldownDays ?? 90);
     const now = Date.now();
+    const cooldownCutoff = cooldownDays > 0 ? now - cooldownDays * 24 * 60 * 60 * 1000 : now;
+
     const ids: string[] = [];
+    const skippedDuplicates: Array<{
+      title: string;
+      existing_proposal_id: string;
+      reason: "idempotency" | "pending_duplicate";
+    }> = [];
+    const skippedRejected: Array<{ title: string; rejected_proposal_id: string }> = [];
+    const batchFingerprints = new Map<string, string>();
 
     await this.db.transaction(async (tx) => {
       for (const item of items) {
+        const origin: MemoryOrigin = item.origin ?? defaultOrigin;
+        const idemKey = item.idempotency_key?.trim() || null;
+
+        // 1. Tool-call / job replay idempotency guard
+        if (idemKey) {
+          const existingByIdem = await tx.get<{ id: string }>(
+            `SELECT id FROM memory_proposals WHERE idempotency_key = ? LIMIT 1`,
+            idemKey,
+          );
+          if (existingByIdem) {
+            skippedDuplicates.push({
+              title: item.title,
+              existing_proposal_id: existingByIdem.id,
+              reason: "idempotency",
+            });
+            continue;
+          }
+        }
+
+        // 2. Semantic fingerprint deduplication guard (pending + rejected cooldown)
+        const fingerprint = computeProposalFingerprint({
+          kind: item.kind,
+          domain: item.domain,
+          target_entity_id: item.target_entity_id,
+          title: item.title,
+          summary: item.summary,
+          proposed_payload: item.proposed_payload,
+          explicit_fingerprint: item.fingerprint,
+        });
+
+        const inBatchId = batchFingerprints.get(fingerprint);
+        if (inBatchId) {
+          skippedDuplicates.push({
+            title: item.title,
+            existing_proposal_id: inBatchId,
+            reason: "pending_duplicate",
+          });
+          continue;
+        }
+
+        const existingPending = await tx.get<{ id: string }>(
+          `SELECT id FROM memory_proposals
+           WHERE fingerprint = ? AND status IN ('pending', 'clarifying')
+           ORDER BY created_at DESC LIMIT 1`,
+          fingerprint,
+        );
+        if (existingPending) {
+          skippedDuplicates.push({
+            title: item.title,
+            existing_proposal_id: existingPending.id,
+            reason: "pending_duplicate",
+          });
+          continue;
+        }
+
+        if (cooldownDays > 0) {
+          const existingRejected = await tx.get<{ id: string }>(
+            `SELECT id FROM memory_proposals
+             WHERE fingerprint = ? AND status = 'rejected' AND resolved_at >= ?
+             ORDER BY resolved_at DESC LIMIT 1`,
+            fingerprint,
+            cooldownCutoff,
+          );
+          if (existingRejected) {
+            skippedRejected.push({
+              title: item.title,
+              rejected_proposal_id: existingRejected.id,
+            });
+            continue;
+          }
+        }
+
         const id = newId("prp");
         ids.push(id);
+        batchFingerprints.set(fingerprint, id);
         await tx.run(
           `INSERT INTO memory_proposals (
             id, batch_id, session_id, source_entry_range_json, kind, action, domain,
             risk_level, title, summary, target_entity_id, existing_snapshot_json,
             proposed_payload_json, clarification_question, confidence, status,
-            resolution_note, resolved_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)`,
+            resolution_note, resolved_at, created_at, origin, fingerprint, idempotency_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?, ?)`,
           id,
           resolvedBatchId,
           sessionId,
@@ -1639,6 +1831,9 @@ export class MemoryRepository {
           item.clarification_question ?? null,
           item.confidence ?? 0.8,
           now,
+          origin,
+          fingerprint,
+          idemKey,
         );
       }
     });
@@ -1648,31 +1843,32 @@ export class MemoryRepository {
       const p = await this.getProposal(id);
       if (p) proposals.push(p);
     }
-    return { batch_id: resolvedBatchId, proposals };
+    return {
+      batch_id: resolvedBatchId,
+      proposals,
+      skipped_duplicates: skippedDuplicates,
+      skipped_rejected: skippedRejected,
+    };
+  }
+
+  async listRecentRejectedProposals(cooldownDays = 90, limit = 50): Promise<MemoryProposalRecord[]> {
+    const cutoff = Date.now() - cooldownDays * 24 * 60 * 60 * 1000;
+    const rows = await this.db.all<Parameters<MemoryRepository["mapProposal"]>[0]>(
+      `SELECT * FROM memory_proposals
+       WHERE status = 'rejected' AND resolved_at >= ?
+       ORDER BY resolved_at DESC
+       LIMIT ?`,
+      cutoff,
+      limit,
+    );
+    return rows.map((r) => this.mapProposal(r));
   }
 
   async getProposal(id: string): Promise<MemoryProposalRecord | undefined> {
-    const row = await this.db.get<{
-      id: string;
-      batch_id: string;
-      session_id: string;
-      source_entry_range_json: string;
-      kind: MemoryProposalKind;
-      action: MemoryProposalAction;
-      domain: string;
-      risk_level: MemoryProposalRiskLevel;
-      title: string;
-      summary: string;
-      target_entity_id: string | null;
-      existing_snapshot_json: string | null;
-      proposed_payload_json: string;
-      clarification_question: string | null;
-      confidence: number;
-      status: MemoryProposalStatus;
-      resolution_note: string | null;
-      resolved_at: number | null;
-      created_at: number;
-    }>(`SELECT * FROM memory_proposals WHERE id = ?`, id);
+    const row = await this.db.get<Parameters<MemoryRepository["mapProposal"]>[0]>(
+      `SELECT * FROM memory_proposals WHERE id = ?`,
+      id,
+    );
     return row ? this.mapProposal(row) : undefined;
   }
 
@@ -1700,27 +1896,10 @@ export class MemoryRepository {
     const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 500);
     params.push(limit);
 
-    const rows = await this.db.all<{
-      id: string;
-      batch_id: string;
-      session_id: string;
-      source_entry_range_json: string;
-      kind: MemoryProposalKind;
-      action: MemoryProposalAction;
-      domain: string;
-      risk_level: MemoryProposalRiskLevel;
-      title: string;
-      summary: string;
-      target_entity_id: string | null;
-      existing_snapshot_json: string | null;
-      proposed_payload_json: string;
-      clarification_question: string | null;
-      confidence: number;
-      status: MemoryProposalStatus;
-      resolution_note: string | null;
-      resolved_at: number | null;
-      created_at: number;
-    }>(`SELECT * FROM memory_proposals ${where} ORDER BY created_at DESC, id ASC LIMIT ?`, ...params);
+    const rows = await this.db.all<Parameters<MemoryRepository["mapProposal"]>[0]>(
+      `SELECT * FROM memory_proposals ${where} ORDER BY created_at DESC, id ASC LIMIT ?`,
+      ...params,
+    );
     return rows.map((r) => this.mapProposal(r));
   }
 
@@ -2194,7 +2373,7 @@ export class MemoryRepository {
     };
   }
 
-  // ==================== Auto Logs (L0 Audit & Revert) ====================
+  // ==================== Auto Logs (L0 Audit, Merge, Decay & Revert) ====================
 
   private mapAutoLog(row: {
     id: string;
@@ -2202,14 +2381,34 @@ export class MemoryRepository {
     summary: string;
     domain: string;
     graphiti_episode_id: string | null;
-    status: "committed" | "reverted";
+    status: MemoryAutoLogStatus;
     created_at: number;
     reverted_at: number | null;
+    origin?: string | null;
+    idempotency_key?: string | null;
+    merged_into_id?: string | null;
   }): MemoryAutoLogRecord {
     return {
-      ...row,
+      id: row.id,
+      session_id: row.session_id,
+      summary: row.summary,
       domain: row.domain as MemoryDomain,
+      graphiti_episode_id: row.graphiti_episode_id,
+      status: row.status,
+      created_at: row.created_at,
+      reverted_at: row.reverted_at,
+      origin: ((row.origin as MemoryOrigin | undefined) ?? "agent"),
+      idempotency_key: row.idempotency_key ?? null,
+      merged_into_id: row.merged_into_id ?? null,
     };
+  }
+
+  async findAutoLogByIdempotencyKey(idempotencyKey: string): Promise<MemoryAutoLogRecord | undefined> {
+    const row = await this.db.get<Parameters<MemoryRepository["mapAutoLog"]>[0]>(
+      `SELECT * FROM memory_auto_logs WHERE idempotency_key = ? LIMIT 1`,
+      idempotencyKey,
+    );
+    return row ? this.mapAutoLog(row) : undefined;
   }
 
   async createAutoLog(input: {
@@ -2217,40 +2416,45 @@ export class MemoryRepository {
     summary: string;
     domain: MemoryDomain;
     graphiti_episode_id?: string | null;
+    origin?: MemoryOrigin;
+    idempotency_key?: string | null;
   }): Promise<MemoryAutoLogRecord> {
+    const idemKey = input.idempotency_key?.trim() || null;
+    if (idemKey) {
+      const existing = await this.findAutoLogByIdempotencyKey(idemKey);
+      if (existing) return existing;
+    }
     const now = Date.now();
     const id = newId("alg");
     await this.db.run(
       `INSERT INTO memory_auto_logs (
-        id, session_id, summary, domain, graphiti_episode_id, status, created_at, reverted_at
-      ) VALUES (?, ?, ?, ?, ?, 'committed', ?, NULL)`,
+        id, session_id, summary, domain, graphiti_episode_id, status, created_at, reverted_at,
+        origin, idempotency_key, merged_into_id
+      ) VALUES (?, ?, ?, ?, ?, 'committed', ?, NULL, ?, ?, NULL)`,
       id,
       input.session_id,
       input.summary,
       input.domain,
       input.graphiti_episode_id ?? null,
       now,
+      input.origin ?? "agent",
+      idemKey,
     );
     return (await this.getAutoLog(id))!;
   }
 
   async getAutoLog(id: string): Promise<MemoryAutoLogRecord | undefined> {
-    const row = await this.db.get<{
-      id: string;
-      session_id: string;
-      summary: string;
-      domain: string;
-      graphiti_episode_id: string | null;
-      status: "committed" | "reverted";
-      created_at: number;
-      reverted_at: number | null;
-    }>(`SELECT * FROM memory_auto_logs WHERE id = ?`, id);
+    const row = await this.db.get<Parameters<MemoryRepository["mapAutoLog"]>[0]>(
+      `SELECT * FROM memory_auto_logs WHERE id = ?`,
+      id,
+    );
     return row ? this.mapAutoLog(row) : undefined;
   }
 
   async listAutoLogs(opts?: {
     session_id?: string;
-    status?: "committed" | "reverted";
+    status?: MemoryAutoLogStatus;
+    since?: number;
     limit?: number;
   }): Promise<MemoryAutoLogRecord[]> {
     const clauses: string[] = [];
@@ -2263,20 +2467,18 @@ export class MemoryRepository {
       clauses.push("status = ?");
       params.push(opts.status);
     }
+    if (opts?.since !== undefined) {
+      clauses.push("created_at >= ?");
+      params.push(opts.since);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 200);
     params.push(limit);
 
-    const rows = await this.db.all<{
-      id: string;
-      session_id: string;
-      summary: string;
-      domain: string;
-      graphiti_episode_id: string | null;
-      status: "committed" | "reverted";
-      created_at: number;
-      reverted_at: number | null;
-    }>(`SELECT * FROM memory_auto_logs ${where} ORDER BY created_at DESC LIMIT ?`, ...params);
+    const rows = await this.db.all<Parameters<MemoryRepository["mapAutoLog"]>[0]>(
+      `SELECT * FROM memory_auto_logs ${where} ORDER BY created_at DESC LIMIT ?`,
+      ...params,
+    );
     return rows.map((r) => this.mapAutoLog(r));
   }
 
@@ -2286,6 +2488,84 @@ export class MemoryRepository {
       episodeUuid,
       id,
     );
+  }
+
+  async markAutoLogsMerged(
+    sourceLogIds: string[],
+    mergedIntoId: string,
+  ): Promise<{ merged_count: number; outbox_ids: string[] }> {
+    const now = Date.now();
+    let mergedCount = 0;
+    const outboxIds: string[] = [];
+
+    await this.db.transaction(async (tx) => {
+      for (const oldId of sourceLogIds) {
+        if (oldId === mergedIntoId) continue;
+        const row = await tx.get<{ id: string; status: string; graphiti_episode_id: string | null }>(
+          `SELECT id, status, graphiti_episode_id FROM memory_auto_logs WHERE id = ?`,
+          oldId,
+        );
+        if (!row || row.status !== "committed") continue;
+        await tx.run(
+          `UPDATE memory_auto_logs SET status = 'merged', merged_into_id = ? WHERE id = ?`,
+          mergedIntoId,
+          oldId,
+        );
+        mergedCount++;
+        if (row.graphiti_episode_id) {
+          const obxId = newId("obx");
+          outboxIds.push(obxId);
+          await tx.run(
+            `INSERT INTO memory_sync_outbox (
+              id, op_type, payload_json, status, attempts, next_retry_at, last_error, created_at, synced_at
+            ) VALUES (?, 'delete_episode', ?, 'pending', 0, ?, NULL, ?, NULL)`,
+            obxId,
+            JSON.stringify({
+              episode_uuid: row.graphiti_episode_id,
+              auto_log_id: oldId,
+              reason: "dreaming_merge",
+              merged_into_id: mergedIntoId,
+            }),
+            now,
+            now,
+          );
+        }
+      }
+    });
+
+    return { merged_count: mergedCount, outbox_ids: outboxIds };
+  }
+
+  async markAutoLogDecayed(
+    logId: string,
+  ): Promise<{ log: MemoryAutoLogRecord; outbox_id: string | null } | undefined> {
+    const existing = await this.getAutoLog(logId);
+    if (!existing) return undefined;
+    if (existing.status !== "committed") {
+      return { log: existing, outbox_id: null };
+    }
+    const now = Date.now();
+    let outboxId: string | null = null;
+    await this.db.transaction(async (tx) => {
+      await tx.run(`UPDATE memory_auto_logs SET status = 'decayed' WHERE id = ?`, logId);
+      if (existing.graphiti_episode_id) {
+        outboxId = newId("obx");
+        await tx.run(
+          `INSERT INTO memory_sync_outbox (
+            id, op_type, payload_json, status, attempts, next_retry_at, last_error, created_at, synced_at
+          ) VALUES (?, 'delete_episode', ?, 'pending', 0, ?, NULL, ?, NULL)`,
+          outboxId,
+          JSON.stringify({
+            episode_uuid: existing.graphiti_episode_id,
+            auto_log_id: logId,
+            reason: "dreaming_decay",
+          }),
+          now,
+          now,
+        );
+      }
+    });
+    return { log: (await this.getAutoLog(logId))!, outbox_id: outboxId };
   }
 
   async revertAutoLog(id: string): Promise<{ log: MemoryAutoLogRecord; outbox_id: string | null } | undefined> {
@@ -2615,5 +2895,459 @@ export class MemoryRepository {
 
     items.sort((a, b) => a.sortKey - b.sortKey);
     return items.map(({ sortKey: _s, ...rest }) => rest);
+  }
+
+  // ==================== Scribe Jobs Queue ====================
+
+  private mapScribeJob(row: {
+    id: string;
+    session_id: string;
+    conversation_id: string;
+    from_entry_id: number;
+    to_entry_id: number;
+    trigger: MemoryScribeTrigger;
+    status: MemoryScribeJobStatus;
+    scribe_conversation_id: string | null;
+    attempts: number;
+    result_json: string;
+    last_error: string | null;
+    created_at: number;
+    started_at: number | null;
+    finished_at: number | null;
+  }): MemoryScribeJobRecord {
+    return {
+      id: row.id,
+      session_id: row.session_id,
+      conversation_id: row.conversation_id,
+      from_entry_id: Number(row.from_entry_id),
+      to_entry_id: Number(row.to_entry_id),
+      trigger: row.trigger,
+      status: row.status,
+      scribe_conversation_id: row.scribe_conversation_id,
+      attempts: Number(row.attempts),
+      result: parseJsonObject(row.result_json) as MemoryScribeJobResult,
+      last_error: row.last_error,
+      created_at: Number(row.created_at),
+      started_at: row.started_at !== null ? Number(row.started_at) : null,
+      finished_at: row.finished_at !== null ? Number(row.finished_at) : null,
+    };
+  }
+
+  async enqueueScribeJob(input: {
+    session_id: string;
+    conversation_id: string;
+    from_entry_id: number;
+    to_entry_id: number;
+    trigger: MemoryScribeTrigger;
+  }): Promise<{ job: MemoryScribeJobRecord; created: boolean }> {
+    const id = newId("scr");
+    const now = Date.now();
+    const inserted = await this.db.runCounted(
+      `INSERT OR IGNORE INTO memory_scribe_jobs (
+        id, session_id, conversation_id, from_entry_id, to_entry_id, trigger, status,
+        scribe_conversation_id, attempts, result_json, last_error, created_at, started_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 0, '{}', NULL, ?, NULL, NULL)`,
+      id,
+      input.session_id,
+      input.conversation_id,
+      input.from_entry_id,
+      input.to_entry_id,
+      input.trigger,
+      now,
+    );
+    if (inserted > 0) {
+      return { job: (await this.getScribeJob(id))!, created: true };
+    }
+    const existing = await this.db.get<Parameters<MemoryRepository["mapScribeJob"]>[0]>(
+      `SELECT * FROM memory_scribe_jobs WHERE session_id = ? AND to_entry_id = ? LIMIT 1`,
+      input.session_id,
+      input.to_entry_id,
+    );
+    return { job: this.mapScribeJob(existing!), created: false };
+  }
+
+  async getScribeJob(id: string): Promise<MemoryScribeJobRecord | undefined> {
+    const row = await this.db.get<Parameters<MemoryRepository["mapScribeJob"]>[0]>(
+      `SELECT * FROM memory_scribe_jobs WHERE id = ?`,
+      id,
+    );
+    return row ? this.mapScribeJob(row) : undefined;
+  }
+
+  async getScribeJobByScribeConversationId(
+    scribeConvId: string,
+  ): Promise<MemoryScribeJobRecord | undefined> {
+    const row = await this.db.get<Parameters<MemoryRepository["mapScribeJob"]>[0]>(
+      `SELECT * FROM memory_scribe_jobs WHERE scribe_conversation_id = ? LIMIT 1`,
+      scribeConvId,
+    );
+    return row ? this.mapScribeJob(row) : undefined;
+  }
+
+  async listScribeJobs(opts?: {
+    session_id?: string;
+    status?: MemoryScribeJobStatus;
+    limit?: number;
+  }): Promise<MemoryScribeJobRecord[]> {
+    const clauses: string[] = [];
+    const params: SqliteValue[] = [];
+    if (opts?.session_id) {
+      clauses.push("session_id = ?");
+      params.push(opts.session_id);
+    }
+    if (opts?.status) {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 200);
+    params.push(limit);
+    const rows = await this.db.all<Parameters<MemoryRepository["mapScribeJob"]>[0]>(
+      `SELECT * FROM memory_scribe_jobs ${where} ORDER BY created_at ASC LIMIT ?`,
+      ...params,
+    );
+    return rows.map((r) => this.mapScribeJob(r));
+  }
+
+  async recoverInterruptedScribeJobs(maxAttempts = 3): Promise<{ reset: number; failed: number }> {
+    const now = Date.now();
+    const reset = await this.db.runCounted(
+      `UPDATE memory_scribe_jobs
+       SET status = 'pending', started_at = NULL
+       WHERE status = 'running' AND attempts < ?`,
+      maxAttempts,
+    );
+    const failed = await this.db.runCounted(
+      `UPDATE memory_scribe_jobs
+       SET status = 'failed', finished_at = ?, last_error = COALESCE(last_error, 'Exceeded max attempts after process restart')
+       WHERE status = 'running' AND attempts >= ?`,
+      now,
+      maxAttempts,
+    );
+    return { reset, failed };
+  }
+
+  async claimNextPendingScribeJob(
+    busySessionIds: ReadonlySet<string>,
+  ): Promise<MemoryScribeJobRecord | undefined> {
+    const candidates = await this.listScribeJobs({ status: "pending", limit: 30 });
+    const target = candidates.find((j) => !busySessionIds.has(j.session_id));
+    if (!target) return undefined;
+    const now = Date.now();
+    const updated = await this.db.runCounted(
+      `UPDATE memory_scribe_jobs
+       SET status = 'running', attempts = attempts + 1, started_at = ?, last_error = NULL
+       WHERE id = ? AND status = 'pending'`,
+      now,
+      target.id,
+    );
+    if (updated === 0) return undefined;
+    return this.getScribeJob(target.id);
+  }
+
+  async setScribeJobConversationId(jobId: string, scribeConversationId: string): Promise<void> {
+    await this.db.run(
+      `UPDATE memory_scribe_jobs SET scribe_conversation_id = ? WHERE id = ?`,
+      scribeConversationId,
+      jobId,
+    );
+  }
+
+  async finishScribeJob(
+    jobId: string,
+    status: "completed" | "skipped" | "failed" | "pending",
+    result: MemoryScribeJobResult,
+    lastError?: string | null,
+  ): Promise<MemoryScribeJobRecord | undefined> {
+    const now = Date.now();
+    const finishedAt = status === "pending" ? null : now;
+    await this.db.run(
+      `UPDATE memory_scribe_jobs
+       SET status = ?, result_json = ?, last_error = ?, finished_at = ?
+       WHERE id = ?`,
+      status,
+      JSON.stringify(result),
+      lastError ?? null,
+      finishedAt,
+      jobId,
+    );
+    return this.getScribeJob(jobId);
+  }
+
+  async listRecentScribeConvMappings(limit = 200): Promise<Array<{ scribe_conversation_id: string; job: MemoryScribeJobRecord }>> {
+    const rows = await this.db.all<Parameters<MemoryRepository["mapScribeJob"]>[0]>(
+      `SELECT * FROM memory_scribe_jobs
+       WHERE scribe_conversation_id IS NOT NULL
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      limit,
+    );
+    return rows
+      .filter((r) => Boolean(r.scribe_conversation_id))
+      .map((r) => ({
+        scribe_conversation_id: r.scribe_conversation_id!,
+        job: this.mapScribeJob(r),
+      }));
+  }
+
+  // ==================== Dreaming Runs Audit & Single-Flight Lock ====================
+
+  private mapDreamingRun(row: {
+    id: string;
+    trigger: MemoryDreamingTrigger;
+    status: MemoryDreamingRunStatus;
+    window_start_at: number;
+    window_end_at: number;
+    stats_json: string;
+    actions_json: string;
+    summary: string;
+    error: string | null;
+    heartbeat_at: number;
+    started_at: number;
+    finished_at: number | null;
+  }): MemoryDreamingRunRecord {
+    const rawStats = parseJsonObject(row.stats_json);
+    const stats: MemoryDreamingStats = {
+      sessions_harvested: Number(rawStats.sessions_harvested ?? 0),
+      auto_logs_scanned: Number(rawStats.auto_logs_scanned ?? 0),
+      episodes_scanned: Number(rawStats.episodes_scanned ?? 0),
+      l0_merged: Number(rawStats.l0_merged ?? 0),
+      l0_decayed: Number(rawStats.l0_decayed ?? 0),
+      proposals_created: Number(rawStats.proposals_created ?? 0),
+      summaries_updated: Number(rawStats.summaries_updated ?? 0),
+      tokens_used: Number(rawStats.tokens_used ?? 0),
+    };
+    let actions: MemoryDreamingAction[] = [];
+    try {
+      const parsed = JSON.parse(row.actions_json);
+      if (Array.isArray(parsed)) actions = parsed as MemoryDreamingAction[];
+    } catch {
+      actions = [];
+    }
+    return {
+      id: row.id,
+      trigger: row.trigger,
+      status: row.status,
+      window_start_at: Number(row.window_start_at),
+      window_end_at: Number(row.window_end_at),
+      stats,
+      actions,
+      summary: row.summary,
+      error: row.error,
+      heartbeat_at: Number(row.heartbeat_at),
+      started_at: Number(row.started_at),
+      finished_at: row.finished_at !== null ? Number(row.finished_at) : null,
+    };
+  }
+
+  async findActiveDreamingRun(staleThresholdMs = 30 * 60_000): Promise<MemoryDreamingRunRecord | undefined> {
+    const now = Date.now();
+    const cutoff = now - staleThresholdMs;
+    // Automatically expire stale interrupted runs whose heartbeat timed out
+    await this.db.run(
+      `UPDATE memory_dreaming_runs
+       SET status = 'failed', error = COALESCE(error, 'Heartbeat expired (>30min)'), finished_at = ?
+       WHERE status = 'running' AND heartbeat_at < ?`,
+      now,
+      cutoff,
+    );
+    const row = await this.db.get<Parameters<MemoryRepository["mapDreamingRun"]>[0]>(
+      `SELECT * FROM memory_dreaming_runs
+       WHERE status = 'running' AND heartbeat_at >= ?
+       ORDER BY started_at DESC LIMIT 1`,
+      cutoff,
+    );
+    return row ? this.mapDreamingRun(row) : undefined;
+  }
+
+  async createDreamingRun(input: {
+    trigger: MemoryDreamingTrigger;
+    window_start_at: number;
+    window_end_at: number;
+  }): Promise<MemoryDreamingRunRecord> {
+    const id = newId("drm");
+    const now = Date.now();
+    const emptyStats: MemoryDreamingStats = {
+      sessions_harvested: 0,
+      auto_logs_scanned: 0,
+      episodes_scanned: 0,
+      l0_merged: 0,
+      l0_decayed: 0,
+      proposals_created: 0,
+      summaries_updated: 0,
+      tokens_used: 0,
+    };
+    await this.db.run(
+      `INSERT INTO memory_dreaming_runs (
+        id, trigger, status, window_start_at, window_end_at, stats_json, actions_json,
+        summary, error, heartbeat_at, started_at, finished_at
+      ) VALUES (?, ?, 'running', ?, ?, ?, '[]', '', NULL, ?, ?, NULL)`,
+      id,
+      input.trigger,
+      input.window_start_at,
+      input.window_end_at,
+      JSON.stringify(emptyStats),
+      now,
+      now,
+    );
+    return (await this.getDreamingRun(id))!;
+  }
+
+  async getDreamingRun(id: string): Promise<MemoryDreamingRunRecord | undefined> {
+    const row = await this.db.get<Parameters<MemoryRepository["mapDreamingRun"]>[0]>(
+      `SELECT * FROM memory_dreaming_runs WHERE id = ?`,
+      id,
+    );
+    return row ? this.mapDreamingRun(row) : undefined;
+  }
+
+  async heartbeatDreamingRun(id: string): Promise<void> {
+    await this.db.run(
+      `UPDATE memory_dreaming_runs SET heartbeat_at = ? WHERE id = ? AND status = 'running'`,
+      Date.now(),
+      id,
+    );
+  }
+
+  async finishDreamingRun(
+    id: string,
+    patch: {
+      status: "completed" | "failed";
+      stats: MemoryDreamingStats;
+      actions: MemoryDreamingAction[];
+      summary: string;
+      error?: string | null;
+    },
+  ): Promise<MemoryDreamingRunRecord | undefined> {
+    const now = Date.now();
+    await this.db.run(
+      `UPDATE memory_dreaming_runs
+       SET status = ?, stats_json = ?, actions_json = ?, summary = ?, error = ?, heartbeat_at = ?, finished_at = ?
+       WHERE id = ?`,
+      patch.status,
+      JSON.stringify(patch.stats),
+      JSON.stringify(patch.actions),
+      patch.summary,
+      patch.error ?? null,
+      now,
+      now,
+      id,
+    );
+    return this.getDreamingRun(id);
+  }
+
+  async getLastCompletedDreamingRun(): Promise<MemoryDreamingRunRecord | undefined> {
+    const row = await this.db.get<Parameters<MemoryRepository["mapDreamingRun"]>[0]>(
+      `SELECT * FROM memory_dreaming_runs
+       WHERE status = 'completed'
+       ORDER BY finished_at DESC LIMIT 1`,
+    );
+    return row ? this.mapDreamingRun(row) : undefined;
+  }
+
+  async listDreamingRuns(limit = 20): Promise<MemoryDreamingRunRecord[]> {
+    const capped = Math.min(Math.max(limit, 1), 100);
+    const rows = await this.db.all<Parameters<MemoryRepository["mapDreamingRun"]>[0]>(
+      `SELECT * FROM memory_dreaming_runs ORDER BY started_at DESC LIMIT ?`,
+      capped,
+    );
+    return rows.map((r) => this.mapDreamingRun(r));
+  }
+
+  /**
+   * Deterministic SQL scan for abnormal metric trends (Dreaming Step 3):
+   * 1. Consecutive >= 2 recent readings with `abnormal_flag IN ('high', 'low', 'critical')`
+   * 2. Consecutive 3 recent readings strictly monotonic in the same direction with >= 15% cumulative change
+   */
+  async findAbnormalMetricTrends(): Promise<
+    Array<{
+      entity_id: string;
+      metric_key: string;
+      metric_label: string;
+      domain: MemoryDomain;
+      unit: string;
+      ref_low: number | null;
+      ref_high: number | null;
+      latest_measured_at: string;
+      reason: "consecutive_abnormal" | "monotonic_shift_15pct";
+      recent_points: MemoryMetricRecord[];
+      change_pct?: number;
+    }>
+  > {
+    const keys = await this.listMetricKeys();
+    const hits: Array<{
+      entity_id: string;
+      metric_key: string;
+      metric_label: string;
+      domain: MemoryDomain;
+      unit: string;
+      ref_low: number | null;
+      ref_high: number | null;
+      latest_measured_at: string;
+      reason: "consecutive_abnormal" | "monotonic_shift_15pct";
+      recent_points: MemoryMetricRecord[];
+      change_pct?: number;
+    }> = [];
+
+    for (const k of keys) {
+      if (k.count < 2) continue;
+      const series = await this.queryMetricSeries({
+        entity_id: k.entity_id,
+        metric_key: k.metric_key,
+        limit: 50,
+      });
+      const pts = series.points;
+      if (pts.length < 2) continue;
+      const last2 = pts.slice(-2);
+      const latest = pts[pts.length - 1]!;
+
+      const consecutiveAbnormal = last2.every(
+        (p) =>
+          p.abnormal_flag === "high" ||
+          p.abnormal_flag === "low" ||
+          p.abnormal_flag === "critical",
+      );
+      if (consecutiveAbnormal) {
+        hits.push({
+          entity_id: k.entity_id,
+          metric_key: k.metric_key,
+          metric_label: series.metric_label,
+          domain: k.domain,
+          unit: series.unit,
+          ref_low: series.ref_low,
+          ref_high: series.ref_high,
+          latest_measured_at: latest.measured_at,
+          reason: "consecutive_abnormal",
+          recent_points: pts.slice(-5),
+        });
+        continue;
+      }
+
+      if (pts.length >= 3) {
+        const last3 = pts.slice(-3);
+        const [a, b, c] = [last3[0]!.value_num, last3[1]!.value_num, last3[2]!.value_num];
+        const strictlyUp = a < b && b < c;
+        const strictlyDown = a > b && b > c;
+        const base = Math.abs(a);
+        const changePct = base > 1e-9 ? Math.abs(c - a) / base : 0;
+        if ((strictlyUp || strictlyDown) && changePct >= 0.15) {
+          hits.push({
+            entity_id: k.entity_id,
+            metric_key: k.metric_key,
+            metric_label: series.metric_label,
+            domain: k.domain,
+            unit: series.unit,
+            ref_low: series.ref_low,
+            ref_high: series.ref_high,
+            latest_measured_at: latest.measured_at,
+            reason: "monotonic_shift_15pct",
+            recent_points: pts.slice(-5),
+            change_pct: Number((changePct * 100).toFixed(1)),
+          });
+        }
+      }
+    }
+
+    return hits;
   }
 }

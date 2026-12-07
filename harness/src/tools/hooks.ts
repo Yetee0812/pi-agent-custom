@@ -12,7 +12,10 @@ import {
 import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { CompactionConfig, OffloadingConfig } from "../config/schema.js";
 import type { ModelTierRouter } from "../models/router.js";
-import { createCompactionHook } from "../runtime/compaction-hook.js";
+import {
+  createCompactionHook,
+  type BeforeCompactEnqueueInfo,
+} from "../runtime/compaction-hook.js";
 import type { ControlPlaneRepository } from "../store/repositories.js";
 import type { PermissionPolicy, SessionRecord } from "../store/types.js";
 
@@ -55,7 +58,7 @@ export interface CoreHooksContext {
     usage: Usage;
     durationMs: number;
   }): Promise<void>;
-  beforeCompactDistill?(sessionId: string): Promise<void>;
+  onBeforeCompactEnqueue?(info: BeforeCompactEnqueueInfo): Promise<void>;
 }
 
 const DEFAULT_CONFIRMATION_TIMEOUT_MS = 5 * 60 * 1000;
@@ -245,7 +248,7 @@ export function createCoreHooksExtension(ctx: CoreHooksContext): Extension {
               modelRouter: ctx.modelRouter,
               resolveSessionByConversation: async (convId) =>
                 (await ctx.resolveSessionByConversation(convId))?.session,
-              beforeCompactDistill: ctx.beforeCompactDistill,
+              onBeforeCompactEnqueue: ctx.onBeforeCompactEnqueue,
               onSummaryUsage: ctx.onSummaryUsage,
             }),
           ]

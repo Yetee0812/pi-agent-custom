@@ -382,6 +382,12 @@ export interface MemoryReminderRecord {
   updated_at: number;
 }
 
+export type MemoryOrigin = "agent" | "scribe" | "dreaming";
+export type MemoryAutoLogStatus = "committed" | "reverted" | "merged" | "decayed";
+export type MemoryDreamingTrigger = "scheduled" | "catchup" | "manual";
+export type MemoryDreamingRunStatus = "running" | "completed" | "failed";
+export type MemoryDreamingActionType = "HARVEST" | "MERGE" | "DECAY" | "PROPOSE" | "SUMMARY";
+
 export interface MemoryProposalRecord {
   id: string;
   batch_id: string;
@@ -402,6 +408,9 @@ export interface MemoryProposalRecord {
   resolution_note: string | null;
   resolved_at: number | null;
   created_at: number;
+  origin?: MemoryOrigin;
+  fingerprint?: string | null;
+  idempotency_key?: string | null;
 }
 
 export interface MemoryAutoLogRecord {
@@ -410,9 +419,45 @@ export interface MemoryAutoLogRecord {
   summary: string;
   domain: MemoryDomain;
   graphiti_episode_id: string | null;
-  status: "committed" | "reverted";
+  status: MemoryAutoLogStatus;
   created_at: number;
   reverted_at: number | null;
+  origin?: MemoryOrigin;
+  idempotency_key?: string | null;
+  merged_into_id?: string | null;
+}
+
+export interface MemoryDreamingAction {
+  type: MemoryDreamingActionType;
+  summary: string;
+  detail: Record<string, unknown>;
+  timestamp: number;
+}
+
+export interface MemoryDreamingStats {
+  sessions_harvested: number;
+  auto_logs_scanned: number;
+  episodes_scanned: number;
+  l0_merged: number;
+  l0_decayed: number;
+  proposals_created: number;
+  summaries_updated: number;
+  tokens_used: number;
+}
+
+export interface MemoryDreamingRunRecord {
+  id: string;
+  trigger: MemoryDreamingTrigger;
+  status: MemoryDreamingRunStatus;
+  window_start_at: number;
+  window_end_at: number;
+  stats: MemoryDreamingStats;
+  actions: MemoryDreamingAction[];
+  summary: string;
+  error: string | null;
+  heartbeat_at: number;
+  started_at: number;
+  finished_at: number | null;
 }
 
 export interface MemoryServiceHealth {
@@ -430,6 +475,10 @@ export interface MemoryServiceHealth {
 export interface MemoryOverviewResponse {
   enabled: boolean;
   auto_commit_l0: boolean;
+  dreaming_enabled?: boolean;
+  dreaming_hour_local?: number;
+  latest_dreaming_run?: MemoryDreamingRunRecord | null;
+  scribe_jobs_pending?: number;
   today: string;
   entities: MemoryEntityRecord[];
   relations: MemoryRelationRecord[];
@@ -463,4 +512,31 @@ export interface MemoryMemberDossier {
   latest_metrics: MemoryMetricRecord[];
   active_reminders: MemoryReminderRecord[];
   linked_file_ids: string[];
+}
+
+export interface MemoryGraphNode {
+  uuid: string;
+  name: string;
+  labels: string[];
+  summary: string;
+  created_at: string | null;
+}
+
+export interface MemoryGraphEdge {
+  uuid: string;
+  name: string;
+  fact: string;
+  source_node_uuid: string;
+  source_name: string;
+  target_node_uuid: string;
+  target_name: string;
+  valid_at: string | null;
+  invalid_at: string | null;
+  created_at: string | null;
+}
+
+export interface MemoryGraphOverviewResponse {
+  group_id: string;
+  nodes: MemoryGraphNode[];
+  edges: MemoryGraphEdge[];
 }
