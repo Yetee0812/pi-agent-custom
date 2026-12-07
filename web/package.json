@@ -14,6 +14,7 @@
     "@assistant-ui/react-markdown": "^0.14.26",
     "@tanstack/react-query": "^5.75.5",
     "clsx": "^2.1.1",
+    "cytoscape": "^3.35.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
@@ -24,6 +25,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.5",
+    "@types/cytoscape": "^3.21.9",
     "@types/react": "^19.1.4",
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.4.1",

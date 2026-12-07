@@ -98,15 +98,18 @@ docker compose up -d --build
 
 ```bash
 # 后端依赖与 Go tool-server 编译
-npm install
+npm run install:all
 npm run build:tool-server
 
 # 启动后端（默认监听 127.0.0.1:8787）
 export DEEPSEEK_API_KEY="your-api-key"
-npm run dev
+npm run dev:harness
 
 # 另开终端启动前端热更新（监听 127.0.0.1:5173，自动代理 /v1/* 到 8787）
-cd web && npm install && npm run dev
+npm run dev:web
+
+# （可选）另开终端启动 Python 记忆微服务（监听 127.0.0.1:8100）
+npm run dev:memory
 ```
 
 也可使用内置的最小开发者 CLI 直接测试：
@@ -135,7 +138,7 @@ npm run cli -- --interactive
 
 ### 2. 运行时主配置（`./data/config.json`）
 
-Schema 定义见 [src/config/schema.ts](./src/config/schema.ts)，支持配置：
+Schema 定义见 [harness/src/config/schema.ts](./harness/src/config/schema.ts)，支持配置：
 - `models`：默认 Provider/Model、分档思考深度映射（`lite`/`pro`/`max`）
 - `compaction`：分层压缩软上限（默认 `200000` tokens、`window_ratio_cap: 0.8`、`keep_recent_tokens: 24000`，支持 `per_model` 覆盖）
 - `sandbox`：`idle_pause_sec`（60s）、`idle_destroy_sec`（900s）、`max_running_sandboxes`（10）、默认资源配额
@@ -166,30 +169,37 @@ Schema 定义见 [src/config/schema.ts](./src/config/schema.ts)，支持配置�
 
 ```text
 .
-├── tool-server/              # Go 静态二进制源码（daemon + bridge、PTY、-pgid 清理、pathguard）
-├── scripts/
-│   └── build-tool-server.sh  # Docker 交叉编译 linux/amd64 & linux/arm64 静态二进制
-├── src/
-│   ├── config/               # config.json Schema 与自动初始化（0600 权限）
-│   ├── store/                # 单 SQLite WAL 数据库、控制面 Repository、Vault AES-256-GCM
-│   ├── models/               # pi-ai 模型分档路由、DeepSeek-V4.1-Flash、Compaction 策略
-│   ├── sandbox/              # Docker CLI、EnvironmentBuilder、JSON-RPC Bridge、LazySandboxManager、LazyDockerExecutionEnv
-│   ├── tools/                # web_search/web_fetch/todo_write、扩展沙箱工具、Custom Tool、Hooks、MCP、Skills、Coordinator
-│   ├── runtime/              # EventBus、EventProjector、宿主机工作区安全浏览、HarnessRuntimeService
-│   ├── server/               # Hono REST API 与 SSE 断线重连网关
-│   └── cli/                  # 服务端入口与开发者验证 CLI
-├── web/                      # 前后端分离前端（React 19 + TypeScript + Vite + Tailwind v4 + assistant-ui）
+├── harness/                  # 主后端 Brain（Node.js + TypeScript + Hono + SQLite WAL）
+│   ├── src/
+│   │   ├── config/           # config.json Schema 与自动初始化（0600 权限）
+│   │   ├── store/            # 单 SQLite WAL 数据库、控制面 Repository、Vault AES-256-GCM
+│   │   ├── models/           # pi-ai 模型分档路由、DeepSeek-V4.1-Flash、Compaction 策略
+│   │   ├── sandbox/          # Docker CLI、EnvironmentBuilder、JSON-RPC Bridge、LazySandboxManager
+│   │   ├── tools/            # web_search/web_fetch/todo_write、扩展沙箱工具、Custom Tool、Hooks、MCP、Skills、Coordinator
+│   │   ├── runtime/          # EventBus、EventProjector、宿主机工作区安全浏览、HarnessRuntimeService
+│   │   ├── server/           # Hono REST API 与 SSE 断线重连网关
+│   │   └── cli/              # 服务端入口与开发者验证 CLI
+│   ├── test/                 # unit / integration / e2e 测试套件
+│   ├── package.json          # 主后端独立依赖与脚本
+│   └── Dockerfile            # 后端多阶段构建（Go + TS + Node 24 Alpine + docker-cli）
+├── web/                      # 前端工作台（React 19 + TypeScript + Vite + Tailwind v4 + assistant-ui）
 │   ├── src/api/              # REST 客户端与 fetch SSE 断线续传封装
 │   ├── src/store/            # Zustand 高频流式状态管理
 │   ├── src/components/       # assistant-ui 对话工作台、HITL 卡片、工作区文件树、控制面管理页
 │   ├── Dockerfile            # 前端多阶段构建（Nginx）
 │   └── nginx.conf            # SPA 回退 + SSE 零缓冲反代
-├── test/
-│   ├── unit/                 # 核心单元测试
-│   ├── integration/          # fauxProvider + SQLite WAL + HTTP/SSE 全流程集成测试
-│   └── e2e/                  # 真实 Docker + Go tool-server 端到端验收测试
-├── Dockerfile                # 后端多阶段构建（Go + TS + Node 24 Alpine + docker-cli）
-└── docker-compose.yml        # 前后端双容器编排
+├── memory-service/           # 长期记忆微服务（Python 3.12 + FastAPI + graphiti-core[falkordb]）
+│   ├── app/                  # 配置、6 大领域 Pydantic 本体、Graphiti 客户端与内部 REST 接口
+│   ├── tests/                # pytest 单元测试
+│   ├── pyproject.toml        # Python 独立依赖定义
+│   └── Dockerfile            # Python 3.12 非 root 运行镜像
+├── tool-server/              # Go 静态二进制源码（daemon + bridge、PTY、-pgid 清理、pathguard）
+├── skills/                   # 领域 Skill 模板目录
+├── scripts/
+│   └── build-tool-server.sh  # Docker 交叉编译 linux/amd64 & linux/arm64 静态二进制
+├── data/                     # 统一持久化数据目录（harness.sqlite / workspaces / files / falkordb）
+├── package.json              # 根编排脚本入口（转发到 harness / web / memory-service）
+└── docker-compose.yml        # 多服务容器编排（falkordb / memory-service / harness / web）
 ```
 
 ---
@@ -197,13 +207,17 @@ Schema 定义见 [src/config/schema.ts](./src/config/schema.ts)，支持配置�
 ## 测试与验证
 
 ```bash
-# 后端类型检查、编译与全套测试（含单元测试、集成测试与真实 Docker E2E 测试）
-npm run typecheck
-npm run build
-npm test
+# 主后端类型检查、编译与全套测试（含单元测试、集成测试与真实 Docker E2E 测试）
+npm run typecheck:harness
+npm run build:harness
+npm run test:harness
 
 # 前端类型检查与生产构建
-cd web && npm run typecheck && npm run build
+npm run typecheck:web
+npm run build:web
+
+# 记忆微服务单元测试
+npm run test:memory
 ```
 
 ---

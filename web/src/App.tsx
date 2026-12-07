@@ -1,17 +1,19 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BarChart3,
   Bot,
   Box,
+  HeartPulse,
   KeyRound,
   MessageSquare,
 } from "lucide-react";
 import { useEffect } from "react";
-import { getApiKey } from "./api/client";
+import { api, getApiKey } from "./api/client";
 import { AgentsPage } from "./components/AgentsPage";
 import { AuthModal } from "./components/AuthModal";
 import { ChatWorkbench } from "./components/ChatWorkbench";
 import { EnvironmentsPage } from "./components/EnvironmentsPage";
+import { MemoryHubPage } from "./components/MemoryHubPage";
 import { UsageVaultsPage } from "./components/UsageVaultsPage";
 import { useAppStore, type NavTab } from "./store/useAppStore";
 
@@ -22,6 +24,7 @@ const NAV_ITEMS: Array<{
   icon: typeof MessageSquare;
 }> = [
   { id: "workbench", label: "对话工作台", shortLabel: "工作台", icon: MessageSquare },
+  { id: "memory", label: "家庭长期记忆", shortLabel: "记忆", icon: HeartPulse },
   { id: "environments", label: "沙箱模板", shortLabel: "沙箱", icon: Box },
   { id: "agents", label: "Agent 配置", shortLabel: "Agent", icon: Bot },
   { id: "usage", label: "用量与凭证", shortLabel: "用量", icon: BarChart3 },
@@ -31,6 +34,15 @@ export function App() {
   const qc = useQueryClient();
   const { activeTab, setActiveTab, authModalOpen, setAuthModalOpen } = useAppStore();
   const hasApiKey = Boolean(getApiKey());
+
+  const memoryOverviewQ = useQuery({
+    queryKey: ["memory-overview"],
+    queryFn: () => api.getMemoryOverview(),
+    enabled: hasApiKey,
+    refetchInterval: 20_000,
+    retry: false,
+  });
+  const pendingMemoryCount = memoryOverviewQ.data?.pending_proposals_count ?? 0;
 
   useEffect(() => {
     if (!getApiKey()) {
@@ -118,6 +130,11 @@ export function App() {
                   )}
                   <Icon className="h-[17px] w-[17px] shrink-0" strokeWidth={active ? 2.1 : 1.8} />
                   <span className="text-[11px] leading-none">{item.shortLabel}</span>
+                  {item.id === "memory" && pendingMemoryCount > 0 && (
+                    <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#BE123C] px-1 font-mono text-[9px] font-bold text-white">
+                      {pendingMemoryCount > 99 ? "99+" : pendingMemoryCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -146,6 +163,7 @@ export function App() {
       {/* Main Content Area */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[#F5F7F9]">
         {activeTab === "workbench" && <ChatWorkbench />}
+        {activeTab === "memory" && <MemoryHubPage />}
         {activeTab === "environments" && <EnvironmentsPage />}
         {activeTab === "agents" && <AgentsPage />}
         {activeTab === "usage" && <UsageVaultsPage />}

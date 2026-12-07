@@ -20,20 +20,29 @@ import {
   ChevronRight,
   Copy,
   Image as ImageIcon,
+  Layers,
+  Loader2,
   Paperclip,
   Send,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   Wrench,
   X,
   XCircle,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import remarkGfm from "remark-gfm";
 import { api } from "../api/client";
-import type { ModelTier, PersistedEventRecord } from "../api/types";
-import type { SessionStreamState } from "../store/useAppStore";
+import type {
+  MemoryAutoLogRecord,
+  MemoryProposalRecord,
+  ModelTier,
+  PersistedEventRecord,
+} from "../api/types";
+import { useAppStore, type SessionStreamState } from "../store/useAppStore";
+import { MemoryAutoSavedCapsule, MemoryProposalCard } from "./MemoryProposalCard";
 
 export interface PendingAttachment {
   id: string;
@@ -215,6 +224,35 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
       continue;
     }
 
+    if (ev.type === "session.compacted") {
+      ensureAssistant(ev);
+      currentAssistantParts.push({
+        type: "data",
+        id: `compact-${ev.id}`,
+        name: "session_compacted",
+        data: {
+          reason: String(ev.payload.reason ?? "manual"),
+          summary: String(ev.payload.summary ?? ""),
+          createdAt: ev.created_at,
+        },
+      });
+      continue;
+    }
+
+    if (ev.type === "session.compaction_failed") {
+      ensureAssistant(ev);
+      currentAssistantParts.push({
+        type: "data",
+        id: `compact-fail-${ev.id}`,
+        name: "compaction_failed",
+        data: {
+          trigger: String(ev.payload.trigger ?? "manual"),
+          message: String(ev.payload.message ?? "上下文压缩失败"),
+        },
+      });
+      continue;
+    }
+
     if (ev.type === "user.interrupt") {
       ensureAssistant(ev);
       currentAssistantParts.push({
@@ -223,6 +261,46 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
         name: "interrupt",
         data: {},
       });
+      continue;
+    }
+
+    if (ev.type === "memory.proposals_created") {
+      ensureAssistant(ev);
+      const proposals = Array.isArray(ev.payload.proposals)
+        ? (ev.payload.proposals as MemoryProposalRecord[])
+        : [];
+      if (proposals.length > 0) {
+        currentAssistantParts.push({
+          type: "data",
+          id: `mem-prp-${ev.id}`,
+          name: "memory_proposals",
+          data: {
+            batchId: String(ev.payload.batch_id ?? ev.id),
+            source: ev.payload.source ? String(ev.payload.source) : undefined,
+            proposals,
+            resolvedStatuses: stream.resolvedProposals,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "memory.auto_saved") {
+      ensureAssistant(ev);
+      const logs = Array.isArray(ev.payload.logs)
+        ? (ev.payload.logs as MemoryAutoLogRecord[])
+        : [];
+      if (logs.length > 0) {
+        currentAssistantParts.push({
+          type: "data",
+          id: `mem-auto-${ev.id}`,
+          name: "memory_auto_saved",
+          data: {
+            logs,
+            revertedMap: stream.revertedAutoLogs,
+          },
+        });
+      }
       continue;
     }
 
@@ -257,6 +335,74 @@ function buildThreadMessages(sessionId: string, stream: SessionStreamState): Thr
 
   flushAssistant(true);
   return messages;
+}
+
+const COMPACTION_REASON_LABEL: Record<string, string> = {
+  manual: "手动触发",
+  threshold: "自动阈值",
+  overflow: "溢出保护",
+};
+
+function CompactionDividerPart({
+  data,
+}: {
+  data: { reason: string; summary: string; createdAt?: number };
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const reasonLabel = COMPACTION_REASON_LABEL[data.reason] ?? data.reason;
+  const timeLabel = data.createdAt
+    ? new Date(data.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : "";
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-[#D4DCE6] bg-[#F8FAFC]">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#475569] transition hover:bg-[#F1F5F9] hover:text-[#141923]"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+        )}
+        <Layers className="h-3.5 w-3.5 shrink-0 text-[#0369A1]" />
+        <span className="font-medium text-[#141923]">上下文已压缩</span>
+        <span className="rounded border border-[#CBD7EB] bg-[#EEF3FC] px-1.5 py-0.5 text-[10px] font-medium text-[#1D4ED8]">
+          {reasonLabel}
+        </span>
+        {timeLabel && (
+          <span className="font-mono text-[10px] tabular-nums text-[#8892A2]">{timeLabel}</span>
+        )}
+        <span className="ml-auto text-[11px] text-[#64748B]">
+          {expanded ? "收起摘要" : `展开摘要 (${data.summary.length} 字)`}
+        </span>
+      </button>
+      {expanded && (
+        <div className="max-h-80 overflow-y-auto border-t border-[#E2E7EE] bg-[#FFFFFF] px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap text-[#334155]">
+          {data.summary || "（无摘要内容）"}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CompactionFailedPart({ data }: { data: { trigger: string; message: string } }) {
+  const triggerLabel = COMPACTION_REASON_LABEL[data.trigger] ?? data.trigger;
+  return (
+    <div className="my-2.5 flex items-start gap-2.5 rounded-lg border border-[#F3D19C] bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#9A3412]">
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 font-semibold">
+          <span>上下文压缩失败</span>
+          <span className="rounded border border-[#F5D0A0] bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#78350F]">
+            {triggerLabel}
+          </span>
+        </div>
+        <div className="mt-0.5 leading-relaxed text-[#7C2D12]">{data.message}</div>
+      </div>
+    </div>
+  );
 }
 
 function ReasoningPart({ text }: { text: string }) {
@@ -618,6 +764,38 @@ function AssistantMessageItem() {
                       </div>
                     </div>
                   ),
+                  session_compacted: CompactionDividerPart as never,
+                  compaction_failed: CompactionFailedPart as never,
+                  memory_proposals: ({
+                    data,
+                  }: {
+                    data: {
+                      batchId: string;
+                      source?: string;
+                      proposals: MemoryProposalRecord[];
+                      resolvedStatuses: Record<string, string>;
+                    };
+                  }) => (
+                    <MemoryProposalCard
+                      batchId={data.batchId}
+                      source={data.source}
+                      proposals={data.proposals}
+                      resolvedStatuses={data.resolvedStatuses}
+                    />
+                  ),
+                  memory_auto_saved: ({
+                    data,
+                  }: {
+                    data: {
+                      logs: MemoryAutoLogRecord[];
+                      revertedMap: Record<string, boolean>;
+                    };
+                  }) => (
+                    <MemoryAutoSavedCapsule
+                      logs={data.logs}
+                      revertedMap={data.revertedMap}
+                    />
+                  ),
                   interrupt: () => (
                     <div className="my-2">
                       <span className="inline-flex items-center rounded-md border border-[#FECDD3] bg-[#FFF1F2] px-2.5 py-1 text-[11px] font-medium text-[#BE123C]">
@@ -655,6 +833,49 @@ function AssistantMessageItem() {
   );
 }
 
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function normalizePastedFilename(file: File, idx: number): string {
+  const rawName = (file.name || "").trim();
+  const isGenericImage =
+    file.type.startsWith("image/") &&
+    (!rawName || /^image\.(png|jpe?g|webp|gif)$/i.test(rawName) || rawName === "blob");
+  if (!isGenericImage && rawName) return rawName;
+
+  const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg").replace(/[^a-z0-9]/gi, "") || "bin";
+  const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+  const suffix = idx > 0 ? `-${idx + 1}` : "";
+  return file.type.startsWith("image/") ? `pasted-image-${stamp}${suffix}.${ext}` : `pasted-file-${stamp}${suffix}.${ext}`;
+}
+
+function extractClipboardFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const collected: File[] = [];
+  if (data.items && data.items.length > 0) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) collected.push(f);
+      }
+    }
+  }
+  if (collected.length === 0 && data.files && data.files.length > 0) {
+    collected.push(...Array.from(data.files));
+  }
+  return collected;
+}
+
 export function AssistantThread({
   sessionId,
   stream,
@@ -667,6 +888,9 @@ export function AssistantThread({
   onClearAttachments,
 }: AssistantThreadProps) {
   const [sendError, setSendError] = useState<string | null>(null);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const { pendingClarificationDraft, setPendingClarificationDraft } = useAppStore();
 
   const isRunning =
     stream.sessionStatus === "running" || stream.sessionStatus === "waiting_input";
@@ -677,80 +901,161 @@ export function AssistantThread({
     [sessionId, stream],
   );
 
+  const sendUserMessage = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed && attachments.length === 0) return;
+    setSendError(null);
+    try {
+      await api.sendEvent(sessionId, {
+        type: "user.message",
+        request_id: `aui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        content: trimmed,
+        mode: isRunning ? sendMode : "normal",
+        ...(selectedTier ? { model_tier: selectedTier } : {}),
+        ...(attachments.length > 0
+          ? {
+              attachments: attachments.map((a) => ({
+                type: a.type,
+                filename: a.filename,
+                mime_type: a.mime_type,
+                ...(a.data_base64 ? { data_base64: a.data_base64 } : {}),
+                ...(a.file_id ? { file_id: a.file_id } : {}),
+              })),
+            }
+          : {}),
+      });
+      onClearAttachments();
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "发送消息失败");
+    }
+  };
+
   const runtime = useExternalStoreRuntime({
     isRunning,
     messages,
     convertMessage: (m) => m,
     onNew: async (message: AppendMessage) => {
-      setSendError(null);
       const text = message.content
         .filter((p): p is { type: "text"; text: string } => p.type === "text")
         .map((p) => p.text)
         .join("\n")
         .trim();
 
-      if (!text && attachments.length === 0) return;
-
-      try {
-        await api.sendEvent(sessionId, {
-          type: "user.message",
-          request_id: `aui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          content: text,
-          mode: isRunning ? sendMode : "normal",
-          ...(selectedTier ? { model_tier: selectedTier } : {}),
-          ...(attachments.length > 0
-            ? {
-                attachments: attachments.map((a) => ({
-                  type: a.type,
-                  filename: a.filename,
-                  mime_type: a.mime_type,
-                  ...(a.data_base64 ? { data_base64: a.data_base64 } : {}),
-                  ...(a.file_id ? { file_id: a.file_id } : {}),
-                })),
-              }
-            : {}),
-        });
-        onClearAttachments();
-      } catch (err) {
-        setSendError(err instanceof Error ? err.message : "发送消息失败");
-      }
+      await sendUserMessage(text);
     },
     onCancel: async () => {
       await api.sendEvent(sessionId, { type: "user.interrupt" }).catch(() => {});
     },
   });
 
-  const handleAttachFile = async (e: React.ChangeEvent<HTMLInputElement>, asImage: boolean) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  useEffect(() => {
+    if (!pendingClarificationDraft) return;
+    runtime.thread.composer.setText(pendingClarificationDraft);
+    setPendingClarificationDraft(null);
+  }, [pendingClarificationDraft, runtime, setPendingClarificationDraft]);
+
+  const attachFiles = async (files: File[], opts?: { forceImage?: boolean; fromPaste?: boolean }) => {
+    if (files.length === 0 || isArchived) return;
     setSendError(null);
+    setUploadingCount((c) => c + files.length);
+
     try {
-      if (asImage || file.type.startsWith("image/")) {
-        const buf = await file.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let bin = "";
-        for (const b of bytes) bin += String.fromCharCode(b);
-        onAddAttachment({
-          id: `${Date.now()}-${file.name}`,
-          type: "image",
-          filename: file.name,
-          mime_type: file.type || "image/png",
-          data_base64: btoa(bin),
-        });
-      } else {
-        const rec = await api.uploadFile(file);
-        onAddAttachment({
-          id: rec.id,
-          type: "file",
-          filename: rec.filename,
-          mime_type: rec.mime_type,
-          file_id: rec.id,
-        });
+      for (let i = 0; i < files.length; i++) {
+        const rawFile = files[i]!;
+        const filename = opts?.fromPaste
+          ? normalizePastedFilename(rawFile, i)
+          : rawFile.name || `upload-${Date.now()}`;
+        const file =
+          filename !== rawFile.name
+            ? new File([rawFile], filename, { type: rawFile.type || "application/octet-stream" })
+            : rawFile;
+
+        const isImage = Boolean(opts?.forceImage) || file.type.startsWith("image/");
+        if (isImage) {
+          // Persist original image to /v1/files for memory traceability while passing base64 for vision
+          const [uploaded, base64] = await Promise.all([
+            api.uploadFile(file).catch(() => null),
+            fileToBase64(file),
+          ]);
+          onAddAttachment({
+            id: uploaded?.id ?? `${Date.now()}-${i}-${file.name}`,
+            type: "image",
+            filename: uploaded?.filename ?? file.name,
+            mime_type: uploaded?.mime_type ?? (file.type || "image/png"),
+            data_base64: base64,
+            ...(uploaded ? { file_id: uploaded.id } : {}),
+          });
+        } else {
+          const rec = await api.uploadFile(file);
+          onAddAttachment({
+            id: rec.id,
+            type: "file",
+            filename: rec.filename,
+            mime_type: rec.mime_type,
+            file_id: rec.id,
+          });
+        }
       }
     } catch (err) {
       setSendError(err instanceof Error ? err.message : "附件上传失败");
     } finally {
-      e.target.value = "";
+      setUploadingCount((c) => Math.max(0, c - files.length));
+    }
+  };
+
+  const handleAttachFile = async (e: React.ChangeEvent<HTMLInputElement>, asImage: boolean) => {
+    const selected = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (selected.length === 0) return;
+    await attachFiles(selected, { forceImage: asImage });
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent) => {
+    if (isArchived) return;
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    // Prevent raw filename text (e.g. from macOS Finder file copy) from polluting the input
+    e.preventDefault();
+    void attachFiles(files, { fromPaste: true });
+  };
+
+  const handleComposerDragOver = (e: React.DragEvent) => {
+    if (isArchived) return;
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!isDragOver) setIsDragOver(true);
+    }
+  };
+
+  const handleComposerDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDragOver(false);
+  };
+
+  const handleComposerDrop = (e: React.DragEvent) => {
+    setIsDragOver(false);
+    if (isArchived) return;
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void attachFiles(files);
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.nativeEvent.isComposing &&
+      !isArchived &&
+      uploadingCount === 0 &&
+      attachments.length > 0
+    ) {
+      const currentText = runtime.thread.composer.getState().text;
+      if (!currentText.trim()) {
+        e.preventDefault();
+        void sendUserMessage("");
+      }
     }
   };
 
@@ -785,17 +1090,69 @@ export function AssistantThread({
           <ArrowDown className="h-4 w-4" />
         </ThreadPrimitive.ScrollToBottom>
 
+        {/* Live Compaction Status Strip */}
+        {stream.compactionStatus.active && (
+          <div
+            className={`shrink-0 border-t px-4 py-2 ${
+              stream.compactionStatus.blocking
+                ? "border-[#F3D19C] bg-[#FFFBEB] text-[#9A3412]"
+                : "border-[#BFDBFE] bg-[#EEF3FC] text-[#1E40AF]"
+            }`}
+          >
+            <div className="mx-auto flex max-w-[780px] items-center gap-2 text-xs">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span className="font-medium">
+                {stream.compactionStatus.blocking
+                  ? "正在阻塞压缩上下文，压缩完成后继续生成..."
+                  : "正在后台压缩上下文..."}
+              </span>
+              {stream.compactionStatus.trigger && (
+                <span className="rounded bg-white/70 px-1.5 py-0.5 text-[10px] font-medium">
+                  {COMPACTION_REASON_LABEL[stream.compactionStatus.trigger] ??
+                    stream.compactionStatus.trigger}
+                </span>
+              )}
+              {stream.compactionStatus.attempt && stream.compactionStatus.attempt > 1 && (
+                <span className="font-mono text-[10px] opacity-80">
+                  第 {stream.compactionStatus.attempt} 次尝试
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Live Memory Distillation Status Strip */}
+        {stream.distilling && (
+          <div className="shrink-0 border-t border-[#DCE5F2] bg-[#F8FAFC] px-4 py-1.5 text-[#1E40AF]">
+            <div className="mx-auto flex max-w-[780px] items-center gap-2 text-xs">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-[#0F766E]" />
+              <span>正在异步整理本轮家庭长期记忆（不阻塞继续对话）...</span>
+            </div>
+          </div>
+        )}
+
         {/* Composer */}
-        <div className="shrink-0 border-t border-[#E2E7EE] bg-[#FAFBFD] px-4 py-3.5">
+        <div
+          className="shrink-0 border-t border-[#E2E7EE] bg-[#FAFBFD] px-4 py-3.5"
+          onDragOver={handleComposerDragOver}
+          onDragLeave={handleComposerDragLeave}
+          onDrop={handleComposerDrop}
+        >
           <div className="mx-auto max-w-[780px]">
-            {attachments.length > 0 && (
-              <div className="mb-2 flex flex-wrap gap-1.5">
+            {(attachments.length > 0 || uploadingCount > 0) && (
+              <div className="mb-2 flex flex-wrap items-center gap-1.5">
                 {attachments.map((att) => (
                   <span
                     key={att.id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#D4DCE6] bg-[#FFFFFF] px-2.5 py-1 text-xs text-[#374151]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4DCE6] bg-[#FFFFFF] px-2 py-1 text-xs text-[#374151] shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                   >
-                    {att.type === "image" ? (
+                    {att.type === "image" && att.data_base64 ? (
+                      <img
+                        src={`data:${att.mime_type};base64,${att.data_base64}`}
+                        alt={att.filename}
+                        className="h-6 w-6 shrink-0 rounded object-cover ring-1 ring-[#DCE2EA]"
+                      />
+                    ) : att.type === "image" ? (
                       <ImageIcon className="h-3.5 w-3.5 text-[#1D4ED8]" />
                     ) : (
                       <Paperclip className="h-3.5 w-3.5 text-[#0369A1]" />
@@ -811,6 +1168,12 @@ export function AssistantThread({
                     </button>
                   </span>
                 ))}
+                {uploadingCount > 0 && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-2.5 py-1 text-[11px] font-medium text-[#1D4ED8]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    正在上传 {uploadingCount} 个附件...
+                  </span>
+                )}
               </div>
             )}
 
@@ -820,16 +1183,30 @@ export function AssistantThread({
               </div>
             )}
 
-            <ComposerPrimitive.Root className="rounded-xl border border-[#CBD4E1] bg-[#FFFFFF] p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition focus-within:border-[#1D4ED8] focus-within:ring-2 focus-within:ring-[#1D4ED8]/10">
+            <ComposerPrimitive.Root
+              onPaste={handleComposerPaste}
+              className={`relative rounded-xl border bg-[#FFFFFF] p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition focus-within:border-[#1D4ED8] focus-within:ring-2 focus-within:ring-[#1D4ED8]/10 ${
+                isDragOver
+                  ? "border-dashed border-[#1D4ED8] bg-[#EFF6FF]/60 ring-2 ring-[#1D4ED8]/20"
+                  : "border-[#CBD4E1]"
+              }`}
+            >
+              {isDragOver && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-[#EFF6FF]/90 text-xs font-medium text-[#1D4ED8]">
+                  松开鼠标即可上传图片或文件
+                </div>
+              )}
+
               <ComposerPrimitive.Input
                 disabled={isArchived}
                 rows={2}
+                onKeyDown={handleInputKeyDown}
                 placeholder={
                   isArchived
                     ? "该会话已归档，无法继续发送消息"
                     : isRunning
-                      ? "任务运行中：可输入插话纠偏或排队，或点击右侧停止"
-                      : "输入任务或问题，Enter 发送，Shift + Enter 换行"
+                      ? "任务运行中：可输入插话纠偏或粘贴图片/文件，或点击右侧停止"
+                      : "输入任务或问题，支持粘贴 / 拖拽图片和文件，Enter 发送，Shift + Enter 换行"
                 }
                 className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-[#141923] placeholder:text-[#8892A2] focus:outline-none disabled:cursor-not-allowed disabled:text-[#94A3B8]"
               />
@@ -842,6 +1219,7 @@ export function AssistantThread({
                     <input
                       type="file"
                       accept="image/*"
+                      multiple
                       className="hidden"
                       onChange={(e) => void handleAttachFile(e, true)}
                     />
@@ -851,6 +1229,7 @@ export function AssistantThread({
                     文件
                     <input
                       type="file"
+                      multiple
                       className="hidden"
                       onChange={(e) => void handleAttachFile(e, false)}
                     />
@@ -875,13 +1254,29 @@ export function AssistantThread({
                       停止
                     </ComposerPrimitive.Cancel>
                   )}
-                  <ComposerPrimitive.Send
-                    disabled={isArchived}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF] disabled:opacity-40"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    发送
-                  </ComposerPrimitive.Send>
+                  {attachments.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={isArchived || uploadingCount > 0}
+                      onClick={() => {
+                        const text = runtime.thread.composer.getState().text;
+                        runtime.thread.composer.setText("");
+                        void sendUserMessage(text);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF] disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      发送
+                    </button>
+                  ) : (
+                    <ComposerPrimitive.Send
+                      disabled={isArchived || uploadingCount > 0}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(29,78,216,0.2)] transition hover:bg-[#1E40AF] disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      发送
+                    </ComposerPrimitive.Send>
+                  )}
                 </div>
               </div>
             </ComposerPrimitive.Root>

@@ -63,7 +63,23 @@ export function CreateSessionModal({ open, onClose, onCreated }: CreateSessionMo
           model_tier: "pro",
           system_prompt:
             "You are a concise, capable engineering assistant. Use structured file tools or bash when working in /workspace.",
-          builtin_tools: ["bash", "read", "write", "edit", "grep", "glob", "list_dir", "todo_write"],
+          builtin_tools: [
+            "bash",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "glob",
+            "list_dir",
+            "todo_write",
+            "memory_recall",
+            "memory_member_dossier",
+            "memory_metrics_query",
+            "memory_reminders_list",
+            "memory_remember",
+            "memory_propose",
+            "memory_export_markdown",
+          ],
         });
         chosenAgent = agt.id;
         await qc.invalidateQueries({ queryKey: ["agents"] });

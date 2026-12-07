@@ -7,3 +7,10 @@ bin/
 *.log
 *.tsbuildinfo
 .DS_Store
+docs/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/

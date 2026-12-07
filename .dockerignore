@@ -1,9 +1,23 @@
+# Used by harness/Dockerfile (build context = repo root, needs harness/ + tool-server/ only)
 node_modules
+**/node_modules
 dist
+**/dist
+.venv
+**/.venv
+__pycache__
+**/__pycache__
+.pytest_cache
+**/.pytest_cache
 data
+bin
+web
+memory-service
+docs
 .git
+.claude
 .env
 .env.local
 *.log
 .DS_Store
-test
+**/test

@@ -1,8 +1,64 @@
 services:
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: local-agent-falkordb
+    restart: unless-stopped
+    environment:
+      - REDIS_ARGS=--appendonly yes --save 60 1 --requirepass ${FALKORDB_PASSWORD:-family_local_dev}
+      - REDISCLI_AUTH=${FALKORDB_PASSWORD:-family_local_dev}
+    volumes:
+      - ./data/falkordb:/data
+    # Optional loopback-only port for local Python development outside Docker:
+    # ports:
+    #   - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  memory-service:
+    build:
+      context: ./memory-service
+      dockerfile: Dockerfile
+    image: local-agent-memory-service:latest
+    container_name: local-agent-memory-service
+    restart: unless-stopped
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    ports:
+      # Bind only to host loopback (127.0.0.1); all /v1/* routes require MEMORY_SERVICE_TOKEN
+      - "127.0.0.1:${MEMORY_SERVICE_PORT:-8100}:8100"
+    environment:
+      - MEMORY_SERVICE_HOST=0.0.0.0
+      - MEMORY_SERVICE_PORT=8100
+      - MEMORY_SERVICE_TOKEN=${MEMORY_SERVICE_TOKEN:-}
+      - FALKORDB_HOST=falkordb
+      - FALKORDB_PORT=6379
+      - FALKORDB_PASSWORD=${FALKORDB_PASSWORD:-family_local_dev}
+      - FALKORDB_DATABASE=${FALKORDB_DATABASE:-family_main}
+      - GRAPHITI_GROUP_ID=family_main
+      - GRAPHITI_LLM_API_KEY=${GRAPHITI_LLM_API_KEY:-${DEEPSEEK_API_KEY:-}}
+      - GRAPHITI_LLM_BASE_URL=${GRAPHITI_LLM_BASE_URL:-${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}}
+      - GRAPHITI_LLM_MODEL=${GRAPHITI_LLM_MODEL:-${DEEPSEEK_MODEL_ID:-deepseek-flash}}
+      - GRAPHITI_LLM_SMALL_MODEL=${GRAPHITI_LLM_SMALL_MODEL:-${DEEPSEEK_MODEL_ID:-deepseek-flash}}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GRAPHITI_EMBEDDING_API_KEY=${GRAPHITI_EMBEDDING_API_KEY:-${OPENAI_API_KEY:-}}
+      - GRAPHITI_EMBEDDING_BASE_URL=${GRAPHITI_EMBEDDING_BASE_URL:-}
+      - GRAPHITI_EMBEDDING_MODEL=${GRAPHITI_EMBEDDING_MODEL:-text-embedding-3-large}
+      - GRAPHITI_EMBEDDING_DIM=${GRAPHITI_EMBEDDING_DIM:-1536}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   harness:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: harness/Dockerfile
     image: local-agent-harness:latest
     container_name: local-agent-harness
     restart: unless-stopped
@@ -23,6 +79,9 @@ services:
       - HARNESS_HOST_DATA_DIR=${PWD}/data
       - HARNESS_HOST_TOOL_SERVER_DIR=${PWD}/bin
       - HARNESS_API_KEY=${HARNESS_API_KEY:-}
+      - HARNESS_MEMORY_ENABLED=${HARNESS_MEMORY_ENABLED:-false}
+      - MEMORY_SERVICE_URL=http://memory-service:8100
+      - MEMORY_SERVICE_TOKEN=${MEMORY_SERVICE_TOKEN:-}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-}
       - DEEPSEEK_MODEL_ID=${DEEPSEEK_MODEL_ID:-}
