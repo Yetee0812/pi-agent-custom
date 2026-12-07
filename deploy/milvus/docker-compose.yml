@@ -1,0 +1,46 @@
+# Milvus standalone 两容器方案：etcd + milvus（本地存储）。
+# 注：v2.6 起 Milvus 移除了单容器内嵌 etcd 的支持（实测 panic:
+# "embedded etcd can not be used under distributed mode"）；minio 镜像各国内
+# 源暂不可用，改用 COMMON_STORAGETYPE=local 本地存储（无需对象存储容器）。
+# 用法：DOCKER_HOST=<colima socket> docker-compose -f deploy/milvus/docker-compose.yml up -d
+# 暴露 19530（gRPC/SDK）与 9091（HTTP/健康检查），只绑 127.0.0.1。
+services:
+  milvus-etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    container_name: pa-milvus-etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    volumes:
+      - pa_milvus_etcd:/etcd
+    command: etcd -advertise-client-urls=http://milvus-etcd:2379 -listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
+    restart: unless-stopped
+
+  milvus-standalone:
+    image: docker.1ms.run/milvusdb/milvus:v2.6.3
+    container_name: pa-milvus-standalone
+    command: ["milvus", "run", "standalone"]
+    security_opt: ["seccomp:unconfined"]
+    environment:
+      ETCD_ENDPOINTS: milvus-etcd:2379
+      COMMON_STORAGETYPE: local
+    volumes:
+      - pa_milvus_data:/var/lib/milvus
+    ports:
+      - "127.0.0.1:19530:19530"
+      - "127.0.0.1:9091:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      - milvus-etcd
+    restart: unless-stopped
+
+volumes:
+  pa_milvus_etcd:
+  pa_milvus_data:

@@ -21,6 +21,8 @@
     "@earendil-works/pi-durable": "1.7.0",
     "@earendil-works/pi-schema": "1.7.0",
     "@hono/node-server": "^1.14.1",
+    "@huggingface/transformers": "^3.7.6",
+    "@zilliz/milvus2-sdk-node": "^3.0.11",
     "hono": "^4.7.10",
     "zod": "^3.24.4"
   },

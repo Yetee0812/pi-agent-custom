@@ -24,6 +24,28 @@ import { EnvironmentBuilder, validateEnvVars } from "../sandbox/env-builder.js";
 import { LazyDockerExecutionEnv } from "../sandbox/execution-env.js";
 import { LazySandboxManager } from "../sandbox/manager.js";
 import { encryptSecret } from "../store/crypto.js";
+import { MemoryService } from "../memory/service.js";
+import { buildMemoryToolsExtension, MEMORY_TOOL_NAMES } from "../memory/agent-tools.js";
+import { DialogFactSaver } from "../memory/agent-facts.js";
+import {
+  GatewayEntityAliasNormalizer,
+  GatewayTextConflictJudge,
+  unavailableTextConflictJudge,
+  type TextConflictJudge,
+} from "../memory/llm-judge.js";
+import {
+  GatewayReportExtractor,
+  unavailableReportExtractor,
+  type ReportExtractor,
+} from "../memory/report-extract.js";
+import {
+  ADD_MEMBER_SKILL,
+  buildPaSystemPrompt,
+  formatInjectionBundle,
+  PA_AGENT_BASE_PROMPT,
+  PA_AGENT_NAME,
+} from "../memory/pa-prompt.js";
+import type { AgentSessionScope } from "../memory/types.js";
 import { openSharedSqlite, type SharedSqliteBundle } from "../store/database.js";
 import { ControlPlaneRepository, newId } from "../store/repositories.js";
 import type {
@@ -93,6 +115,16 @@ export class HarnessRuntimeService {
   readonly loadedConfig: LoadedConfig;
   readonly sqlite!: SharedSqliteBundle;
   readonly repo!: ControlPlaneRepository;
+  readonly memory!: MemoryService;
+  /** PA 健康 Agent 种子 ID（init 时按名字创建或复用；为 null 表示种子失败）。 */
+  private paHealthAgentId: string | null = null;
+  private paHealthEnvId: string | null = null;
+  /** 对话事实落库（memory_save_fact / memory_link_feedback 背后的逻辑）。 */
+  memoryFacts!: DialogFactSaver;
+  /** 冲突判定器；测试注入 faux provider 时降级为永远低置信（一律交回用户）。 */
+  memoryJudge!: TextConflictJudge;
+  /** 体检报告识别提取（图片/文字 → 化验项）；测试环境降级为不可用。 */
+  reportExtractor!: ReportExtractor;
   readonly docker: DockerClient;
   readonly builder!: EnvironmentBuilder;
   readonly sandboxManager!: LazySandboxManager;
@@ -110,6 +142,7 @@ export class HarnessRuntimeService {
   private readonly childToParentConv = new Map<string, string>();
   private readonly registeredDynamicExtensions = new Map<string, Extension>();
   private backupTimer: NodeJS.Timeout | null = null;
+  private nightlyTimer: NodeJS.Timeout | null = null;
 
   private constructor(options: RuntimeOptions) {
     this.loadedConfig = options.loadedConfig;
@@ -136,6 +169,36 @@ export class HarnessRuntimeService {
     const repo = new ControlPlaneRepository(sqlite.db);
     (this as { repo: ControlPlaneRepository }).repo = repo;
 
+    const memory = new MemoryService(sqlite.db, {
+      filesDir: path.join(this.loadedConfig.dataDir, "memory-files"),
+    });
+    (this as { memory: MemoryService }).memory = memory;
+    // 启动兜底对账（写入即入库的队列在重启后会丢）：Milvus 未配置/不可达时内部静默跳过。
+    void memory.care.reconcileVectors().catch(() => {});
+    const memoryJudge: TextConflictJudge = options.customModels
+      ? unavailableTextConflictJudge()
+      : new GatewayTextConflictJudge();
+    const memoryFacts = new DialogFactSaver({
+      health: memory.store,
+      assertAccess: (scope) => memory.assertAccess(scope),
+      judge: memoryJudge,
+      // 写入侧语义候选预筛（方案 B）：Milvus 可用时新事实向量检索补候选；
+      // customModels（单测/离线环境）跳过。失败返回空，落库降级纯时间窗。
+      semanticSearch: options.customModels ? undefined : (q) => memory.semanticCandidates(q),
+      // 写入侧别名学习：与判定器同一网关配置，测试环境（customModels）跳过。
+      aliasNormalizer: options.customModels
+        ? undefined
+        : process.env.DEEPSEEK_API_KEY
+          ? new GatewayEntityAliasNormalizer()
+          : undefined,
+    });
+    this.memoryJudge = memoryJudge;
+    this.memoryFacts = memoryFacts;
+    const memoryExtractor = options.customModels
+      ? unavailableReportExtractor()
+      : new GatewayReportExtractor();
+    this.reportExtractor = memoryExtractor;
+
     const builder = new EnvironmentBuilder(this.docker, repo);
     (this as { builder: EnvironmentBuilder }).builder = builder;
 
@@ -156,6 +219,13 @@ export class HarnessRuntimeService {
 
     // Install base extensions in registry
     this.installCoreExtensions();
+
+    // PA 健康 Agent 种子（失败不阻塞启动；创建会话时会报 PA_AGENT_NOT_READY）
+    try {
+      await this.ensurePaHealthBootstrap();
+    } catch (err) {
+      console.warn("[pa] agent bootstrap failed:", err);
+    }
 
     // Re-hydrate dynamic extensions for existing active sessions (custom tools, MCP, skills, multiagent)
     const activeSessions = await repo.listActiveSessions();
@@ -198,7 +268,9 @@ export class HarnessRuntimeService {
     );
     (this as { harness: Harness }).harness = harness;
 
-    const projector = new EventProjector(harness, repo, this.bus);
+    const projector = new EventProjector(harness, repo, this.bus, (sessionId, conversationId, text) => {
+      void this.captureL0Turn(sessionId, conversationId, "assistant", text).catch(() => {});
+    });
     (this as { projector: EventProjector }).projector = projector;
 
     // Emit sandbox.status_changed persisted events
@@ -227,6 +299,10 @@ export class HarnessRuntimeService {
     if (!options.skipReaper) {
       sandboxManager.startReaper(10_000);
       this.startDailyBackupAndCleanup();
+      this.nightlyTimer = setInterval(() => {
+        void this.memory.care.runNightlyIfDue(Date.now()).catch(() => {});
+      }, 30_000);
+      this.nightlyTimer.unref();
     }
   }
 
@@ -295,6 +371,20 @@ export class HarnessRuntimeService {
               lines.push(`Mounted input files:\n${names.map((n) => `- ${n}`).join("\n")}`);
             }
             return lines.join("\n");
+          }),
+          // PA 必传块（方案 §1-6/§6.3）：短画像 + 第一层关键槽 + Pin 三格，每轮随上下文注入，不经 LLM 选路。
+          section("memory_bundle", async (input) => {
+            const session = await this.resolveSessionForConversation(String(input.conversationId));
+            if (!session || !this.paHealthAgentId || session.agent_id !== this.paHealthAgentId) return undefined;
+            const scope = await this.memory.store.getAgentSession(session.id);
+            if (!scope) return undefined;
+            const bundle = await this.memory.care.injectionBundle({
+              operator_id: scope.operator_id,
+              family_id: scope.family_id,
+              member_id: scope.member_id,
+              matter_id: scope.matter_id,
+            });
+            return formatInjectionBundle(bundle);
           }),
         ],
       }),
@@ -830,6 +920,231 @@ export class HarnessRuntimeService {
     return session;
   }
 
+  // ==================== PA 健康 Agent（对话式记忆） ====================
+
+  /** PA 健康 Agent 与默认环境的种子；按名字存在则复用。失败由 init 记 WARN。 */
+  private async ensurePaHealthBootstrap(): Promise<void> {
+    const agents = await this.repo.listAgents({ limit: 100 });
+    const existing = agents.items.find((a) => a.name === PA_AGENT_NAME);
+    if (existing) {
+      this.paHealthAgentId = existing.id;
+      // add_member skill 补挂：agent 版本里没有时升一版，并把未归档会话指到新版本（老会话也能用新 skill）。
+      const currentVer = await this.repo.getAgentVersion(existing.id, existing.latest_version);
+      if (currentVer && !currentVer.skills.some((s) => s.name === ADD_MEMBER_SKILL.name)) {
+        const nextVer = await this.createAgentVersion(existing.id, {
+          skills: [...currentVer.skills, ADD_MEMBER_SKILL],
+        });
+        for (const session of await this.repo.listActiveSessions()) {
+          if (session.agent_id === existing.id) {
+            await this.repo.updateSessionAgentVersion(session.id, nextVer.version);
+          }
+        }
+      }
+    } else {
+      const agent = await this.createAgent({
+        name: PA_AGENT_NAME,
+        model_tier: "pro",
+        system_prompt: PA_AGENT_BASE_PROMPT,
+        builtin_tools: [],
+        skills: [ADD_MEMBER_SKILL],
+      });
+      this.paHealthAgentId = agent.id;
+    }
+    const envs = await this.repo.listEnvironments({ limit: 100 });
+    const env = envs.items.find((e) => e.name === "pa-health");
+    if (env) {
+      this.paHealthEnvId = env.id;
+    } else {
+      const created = await this.createEnvironment({ name: "pa-health" });
+      this.paHealthEnvId = created.id;
+    }
+  }
+
+  /** 为健康对话创建或复用 PA Agent 会话，并把会话绑定到记忆范围（权限随绑定走）。 */
+  async createMemorySession(input: {
+    operator_id: string;
+    family_id: string;
+    member_id: string;
+    matter_id?: string | null;
+    force_new?: boolean;
+  }): Promise<{ session_id: string; agent_id: string; reused: boolean }> {
+    if (!this.paHealthAgentId || !this.paHealthEnvId) {
+      throw new DomainError(503, "PA_AGENT_NOT_READY", "PA 健康 Agent 尚未初始化完成，请稍后重试");
+    }
+    await this.memory.assertAccess({
+      operator_id: input.operator_id,
+      family_id: input.family_id,
+      member_id: input.member_id,
+      matter_id: input.matter_id ?? undefined,
+    });
+    const member = await this.memory.repo.getMember(input.member_id);
+    if (!member || member.family_id !== input.family_id) {
+      throw new DomainError(404, "MEMBER_NOT_FOUND", "成员不存在或不属于当前家庭");
+    }
+    let matterTitle: string | null = null;
+    let matterGoal = "";
+    let matterNext = "";
+    if (input.matter_id) {
+      const matter = await this.memory.store.getMatterDetail(input.matter_id);
+      if (!matter || matter.family_id !== input.family_id || matter.member_id !== input.member_id) {
+        throw new DomainError(404, "MATTER_NOT_FOUND", "健康事项不存在或不属于当前成员");
+      }
+      matterTitle = matter.title;
+      matterGoal = matter.goal ?? "";
+      matterNext = matter.next_step ?? "";
+    }
+    const matterId = input.matter_id ?? null;
+    if (!input.force_new) {
+      const existing = await this.memory.store.listAgentSessions({
+        operator_id: input.operator_id,
+        family_id: input.family_id,
+        member_id: input.member_id,
+        matter_id: matterId,
+      });
+      for (const row of existing) {
+        const session = await this.repo.getSession(row.session_id);
+        if (session && session.status !== "archived") {
+          return { session_id: session.id, agent_id: session.agent_id, reused: true };
+        }
+      }
+    }
+    const profileRow = await this.memory.store.getMemberProfile(input.member_id);
+    const session = await this.createSession({
+      agent_id: this.paHealthAgentId,
+      environment_id: this.paHealthEnvId,
+      overrides: {
+        system_prompt: buildPaSystemPrompt({
+          memberName: member.name,
+          profile: profileRow?.profile ?? "",
+          allergies: profileRow?.allergies ?? "",
+          chronic: profileRow?.chronic ?? "",
+          taboo: profileRow?.taboo ?? "",
+          medications: profileRow?.medications ?? "",
+          matterTitle,
+          matterGoal,
+          matterNext,
+        }),
+        model_tier: "pro",
+        builtin_tools: [],
+      },
+    });
+    await this.memory.store.upsertAgentSession({
+      session_id: session.id,
+      operator_id: input.operator_id,
+      family_id: input.family_id,
+      member_id: input.member_id,
+      matter_id: matterId,
+    });
+    return { session_id: session.id, agent_id: session.agent_id, reused: false };
+  }
+
+  /** PA 健康对话：列出成员下未归档的 Agent 会话（含事项标题，供会话列表 UI），按创建时间倒序。 */
+  async listMemorySessions(input: {
+    operator_id: string;
+    family_id: string;
+    member_id: string;
+  }): Promise<{
+    items: Array<{
+      session_id: string;
+      matter_id: string | null;
+      matter_title: string | null;
+      status: string;
+      created_at: number;
+    }>;
+  }> {
+    await this.memory.assertAccess({
+      operator_id: input.operator_id,
+      family_id: input.family_id,
+      member_id: input.member_id,
+    });
+    const rows = await this.memory.store.listMemberAgentSessions(input);
+    const items: Array<{
+      session_id: string;
+      matter_id: string | null;
+      matter_title: string | null;
+      status: string;
+      created_at: number;
+    }> = [];
+    for (const row of rows) {
+      const session = await this.repo.getSession(row.session_id);
+      if (!session || session.status === "archived") continue;
+      const matter = row.matter_id ? await this.memory.store.getMatterDetail(row.matter_id) : null;
+      items.push({
+        session_id: row.session_id,
+        matter_id: row.matter_id,
+        matter_title: matter?.title ?? null,
+        status: session.status,
+        created_at: row.created_at,
+      });
+      if (items.length >= 30) break;
+    }
+    return { items };
+  }
+
+  /** memory_request_choice 发起：置 waiting_input 并广播 custom_tool_use 事件（UI 出卡片）。 */
+  private async emitChoiceRequest(info: {
+    sessionId: string;
+    conversationId: string;
+    taskId: string;
+    toolUseId: string;
+    toolName: string;
+    input: Record<string, unknown>;
+    deadlineMs: number;
+  }): Promise<void> {
+    await this.repo.updateSessionStatus(info.sessionId, "waiting_input");
+    await this.projector.emitPersisted(
+      info.sessionId,
+      "agent.custom_tool_use",
+      {
+        tool_use_id: info.toolUseId,
+        name: info.toolName,
+        input: info.input,
+        deadline_ms: info.deadlineMs,
+      },
+      { sourceKey: "custom_req:" + info.toolUseId },
+    );
+    await this.projector.emitPersisted(info.sessionId, "session.status_waiting_input", {
+      reason: "custom_tool",
+      tool_use_id: info.toolUseId,
+    });
+  }
+
+  /** memory_request_choice 结算：没有其余挂起交互时恢复 running。 */
+  private async emitChoiceSettled(info: {
+    sessionId: string;
+    toolUseId: string;
+    status: "resolved" | "expired" | "aborted";
+  }): Promise<void> {
+    const remaining = await this.repo.countPendingInteractions(info.sessionId);
+    if (remaining === 0 && info.status === "resolved") {
+      await this.repo.updateSessionStatus(info.sessionId, "running");
+    }
+  }
+
+  /** L0 原文层（方案 §2.1）：PA 会话每轮对话原文落库，只作原料与溯源，不进真值召回。 */
+  private async captureL0Turn(
+    sessionId: string,
+    conversationId: string,
+    role: "user" | "assistant",
+    text: string,
+  ): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const session = await this.repo.getSession(sessionId);
+    if (!session || !this.paHealthAgentId || session.agent_id !== this.paHealthAgentId) return;
+    const scope = await this.memory.store.getAgentSession(sessionId);
+    if (!scope) return;
+    await this.memory.store.insertL0Turn({
+      session_id: sessionId,
+      conversation_id: conversationId || String(session.conversation_id),
+      family_id: scope.family_id,
+      member_id: scope.member_id,
+      matter_id: scope.matter_id,
+      role,
+      text: trimmed.slice(0, 4000),
+    });
+  }
+
   private async ensureSessionExtensionsRegistered(session: SessionRecord): Promise<void> {
     const agentVer = await this.repo.getAgentVersion(session.agent_id, session.agent_version);
     if (!agentVer) return;
@@ -899,6 +1214,29 @@ export class HarnessRuntimeService {
       this.registeredDynamicExtensions.set(extName, ext);
       extensions.push(ext);
       for (const ct of customTools) enabledToolNames.add(ct.name);
+    }
+
+    // PA 健康 Agent：挂记忆工具（范围在 createMemorySession 时写入 mem_agent_sessions）
+    if (this.paHealthAgentId && agentVer.agent_id === this.paHealthAgentId) {
+      const memoryExtName = `harness.memory.${sessionId}`;
+      let memoryExt = this.registeredDynamicExtensions.get(memoryExtName);
+      if (!memoryExt) {
+        memoryExt = buildMemoryToolsExtension(memoryExtName, {
+          memory: this.memory,
+          facts: this.memoryFacts,
+          repo: this.repo,
+          callbacks: {
+            resolveSessionId: async (convId) => (await this.resolveSessionForConversation(convId))?.id,
+            getScope: async (sid) => (await this.memory.store.getAgentSession(sid)) ?? undefined,
+            onChoiceRequested: (info) => this.emitChoiceRequest(info),
+            onChoiceSettled: (info) => this.emitChoiceSettled(info),
+          },
+        });
+        this.registry.install(memoryExt);
+        this.registeredDynamicExtensions.set(memoryExtName, memoryExt);
+      }
+      extensions.push(memoryExt);
+      for (const name of MEMORY_TOOL_NAMES) enabledToolNames.add(name);
     }
 
     // MCP tools extension (uses pre-cached tool definitions; 0 container startup)
@@ -1084,6 +1422,25 @@ export class HarnessRuntimeService {
         const attachments = Array.isArray(p.attachments) ? p.attachments : [];
         const mode = p.mode ?? "normal";
 
+        // 会话配置同步（幂等）：会话创建后新加的工具/skill（如 PA member 工具）在这里补进对话。
+        // 工具列表在会话创建时快照，不主动同步的话老会话永远拿不到新工具；只在空闲时同步避免和运行中任务竞态。
+        if (session.status === "idle") {
+          const currentAgentVer = await this.repo.getAgentVersion(session.agent_id, session.agent_version);
+          if (currentAgentVer) {
+            const synced = this.prepareConversationConfig(sessionId, currentAgentVer, session.overrides);
+            await conv
+              .configure(
+                {
+                  extensions: synced.extensions,
+                  tools: this.resolveToolObjects(synced.extensions, synced.enabledToolNames),
+                  instructions: synced.instructions,
+                },
+                BACKGROUND_CONTEXT,
+              )
+              .catch(() => {});
+          }
+        }
+
         // Optional mid-session model switch (PRD FR-6)
         if (p.model_tier || p.model_ref) {
           const route = this.modelRouter.resolve({
@@ -1104,6 +1461,7 @@ export class HarnessRuntimeService {
           | { type: "image"; data: string; mimeType: string }
         > = [];
         const nonImageHints: string[] = [];
+        const attachmentNames: string[] = [];
 
         for (const att of attachments) {
           if (att.type === "image") {
@@ -1116,6 +1474,7 @@ export class HarnessRuntimeService {
             }
             let base64Data = att.data_base64;
             let mimeType = att.mime_type ?? "image/png";
+            let displayName = att.filename ?? "图片";
             if (!base64Data && att.file_id) {
               const fileRec = await this.repo.getFile(att.file_id);
               if (!fileRec) {
@@ -1123,22 +1482,26 @@ export class HarnessRuntimeService {
               }
               base64Data = fs.readFileSync(fileRec.storage_path).toString("base64");
               mimeType = fileRec.mime_type;
+              if (!att.filename) displayName = fileRec.filename;
             }
             if (!base64Data) {
               throw new DomainError(400, "INVALID_ATTACHMENT", "Image attachment requires data_base64 or file_id");
             }
             modelContent.push({ type: "image", data: base64Data, mimeType });
+            attachmentNames.push(displayName);
           } else {
             // Non-image attachments are written to workspace/inputs/ with path hint (0 container startup)
             const inputsDir = path.join(session.workspace_dir, "inputs");
             fs.mkdirSync(inputsDir, { recursive: true });
             let targetName = att.filename ?? `attachment_${Date.now()}`;
+            let displayName = att.filename ?? "附件";
             if (att.file_id) {
               const fileRec = await this.repo.getFile(att.file_id);
               if (!fileRec) {
                 throw new DomainError(404, "FILE_NOT_FOUND", `Attachment file not found: ${att.file_id}`);
               }
               targetName = path.basename(att.filename ?? fileRec.filename);
+              if (!att.filename) displayName = fileRec.filename;
               fs.copyFileSync(fileRec.storage_path, path.join(inputsDir, targetName));
             } else if (att.data_base64) {
               targetName = path.basename(targetName);
@@ -1148,6 +1511,7 @@ export class HarnessRuntimeService {
               );
             }
             nonImageHints.push(`[Attached file available at /workspace/inputs/${targetName}]`);
+            attachmentNames.push(displayName);
           }
         }
 
@@ -1158,6 +1522,10 @@ export class HarnessRuntimeService {
         if (modelContent.length === 0) {
           throw new DomainError(400, "EMPTY_MESSAGE", "user.message requires non-empty content or attachments");
         }
+        // L0 原文层（方案 §2.1）：用户轮先落原文，再提交对话。
+        await this
+          .captureL0Turn(sessionId, String(session.conversation_id), "user", textContent || fullText)
+          .catch(() => {});
 
         const { event } = await this.repo.appendEvent({
           session_id: sessionId,
@@ -1166,6 +1534,7 @@ export class HarnessRuntimeService {
             content: textContent,
             mode,
             attachments_count: attachments.length,
+            attachment_names: attachmentNames,
           },
           request_id: body.request_id ?? null,
         });
@@ -1354,6 +1723,10 @@ export class HarnessRuntimeService {
     if (this.backupTimer) {
       clearInterval(this.backupTimer);
       this.backupTimer = null;
+    }
+    if (this.nightlyTimer) {
+      clearInterval(this.nightlyTimer);
+      this.nightlyTimer = null;
     }
     await this.projector.detachAll();
     await this.sandboxManager.shutdownAll();

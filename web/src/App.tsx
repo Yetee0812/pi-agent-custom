@@ -1,26 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  BarChart3,
-  Bot,
-  Box,
-  Cpu,
-  KeyRound,
-  MessageSquare,
-} from "lucide-react";
+import { Cpu, FolderHeart, KeyRound, ListChecks, MessageSquare, House } from "lucide-react";
 import { useEffect } from "react";
 import { getApiKey } from "./api/client";
-import { AgentsPage } from "./components/AgentsPage";
 import { AuthModal } from "./components/AuthModal";
-import { ChatWorkbench } from "./components/ChatWorkbench";
-import { EnvironmentsPage } from "./components/EnvironmentsPage";
-import { UsageVaultsPage } from "./components/UsageVaultsPage";
+import { AgentPage, ArchivePage, HomePage, MatterPage } from "./components/health/HealthPages";
+import { MemberSwitcher } from "./components/health/MemberSwitcher";
 import { useAppStore, type NavTab } from "./store/useAppStore";
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof MessageSquare }> = [
-  { id: "workbench", label: "对话工作台", icon: MessageSquare },
-  { id: "environments", label: "沙箱模板", icon: Box },
-  { id: "agents", label: "Agent 配置", icon: Bot },
-  { id: "usage", label: "用量与凭证", icon: BarChart3 },
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof House }> = [
+  { id: "home", label: "家庭首页", icon: House },
+  { id: "archive", label: "健康档案", icon: FolderHeart },
+  { id: "matter", label: "健康事项", icon: ListChecks },
+  { id: "agent", label: "健康 Agent", icon: MessageSquare },
 ];
 
 export function App() {
@@ -44,7 +35,7 @@ export function App() {
             </div>
             <div className="leading-tight">
               <span className="text-sm font-semibold tracking-tight text-zinc-100">
-                Agent Harness
+                家庭健康
               </span>
               <span className="ml-2 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                 assistant-ui
@@ -75,22 +66,25 @@ export function App() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAuthModalOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
-        >
-          <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-          API Key 配置
-        </button>
+        <div className="flex items-center gap-2">
+          <MemberSwitcher />
+          <button
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+            API Key 配置
+          </button>
+        </div>
       </nav>
 
       {/* Active Page */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {activeTab === "workbench" && <ChatWorkbench />}
-        {activeTab === "environments" && <EnvironmentsPage />}
-        {activeTab === "agents" && <AgentsPage />}
-        {activeTab === "usage" && <UsageVaultsPage />}
+        {activeTab === "home" && <HomePage />}
+        {activeTab === "archive" && <ArchivePage />}
+        {activeTab === "matter" && <MatterPage />}
+        {activeTab === "agent" && <AgentPage />}
       </div>
 
       <AuthModal

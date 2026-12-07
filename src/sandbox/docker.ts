@@ -14,6 +14,9 @@ export class DockerClient {
   async runCommand(args: string[], opts?: { timeoutMs?: number }): Promise<{ stdout: string; stderr: string }> {
     const { stdout, stderr } = await execFileAsync("docker", args, {
       timeout: opts?.timeoutMs ?? 60_000,
+      // timeout 触发时默认只发 SIGTERM；docker CLI 等待网络响应时不响应它，
+      // 实测会挂满上层超时（30s+）。SIGKILL 保证超时真的终止子进程。
+      killSignal: "SIGKILL",
       maxBuffer: 10 * 1024 * 1024,
     });
     return { stdout: stdout.toString(), stderr: stderr.toString() };
@@ -36,6 +39,13 @@ export class DockerClient {
   }
 
   async resolveImageDigest(imageRef: string): Promise<string | null> {
+    // daemon 不可达时 digest 必然拿不到；跳过 manifest inspect，避免它直连
+    // registry 在离线/受限网络上挂满 30s（createEnvironment 每次都要调它）。
+    try {
+      await this.runCommand(["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 5_000 });
+    } catch {
+      return null;
+    }
     try {
       const { stdout } = await this.runCommand([
         "image",

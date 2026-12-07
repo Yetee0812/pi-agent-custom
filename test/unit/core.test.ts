@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadOrCreateConfig } from "../../src/config/loader.js";
 import { ModelTierRouter } from "../../src/models/router.js";
 import { listWorkspaceTree, readWorkspaceFile, WorkspacePathError } from "../../src/runtime/workspace.js";
@@ -131,9 +131,24 @@ describe("Environment Image Hash & Dockerfile Generator", () => {
 });
 
 describe("ModelTierRouter (DeepSeek-V4.1-Flash)", () => {
+  // .env 里的 DEEPSEEK_* 会在 loadOrCreateConfig 里覆盖显式配置；本组用例固定走默认值。
+  const savedEnv: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    for (const key of ["DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL_ID", "DEEPSEEK_API_KEY"]) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+  afterEach(() => {
+    for (const key of Object.keys(savedEnv)) {
+      const value = savedEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
   it("resolves deepseek-flash with 1M context window, vision input, and tier reasoning effort", () => {
     const dir = makeTmpDir();
-    const { config } = loadOrCreateConfig({ dataDir: dir });
+    const { config } = loadOrCreateConfig({ dataDir: dir, skipDotEnv: true });
     const router = new ModelTierRouter(config);
 
     const lite = router.resolve({ model_tier: "lite" });
@@ -157,6 +172,7 @@ describe("ModelTierRouter (DeepSeek-V4.1-Flash)", () => {
     const dir = makeTmpDir();
     const { config } = loadOrCreateConfig({
       dataDir: dir,
+      skipDotEnv: true,
       overrides: {
         models: {
           default_provider: "deepseek",

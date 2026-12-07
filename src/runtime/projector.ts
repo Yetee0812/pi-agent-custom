@@ -51,6 +51,8 @@ export class EventProjector {
     private readonly harness: Harness,
     private readonly repo: ControlPlaneRepository,
     private readonly bus: SessionEventBus,
+    /** PA 记忆 L0（方案 §2.1）：助手每轮回复文本回调，供调用方落原文层；缺省不回调。 */
+    private readonly onAssistantMessage?: (sessionId: string, conversationId: string, text: string) => void,
   ) {}
 
   async emitPersisted(
@@ -200,6 +202,7 @@ export class EventProjector {
           },
           { sourceKey: `entry:${entry.id}:message` },
         );
+        this.onAssistantMessage?.(sessionId, this.watches.get(sessionId)?.conversationId ?? "", answerText);
       }
 
       for (const tc of toolCalls) {

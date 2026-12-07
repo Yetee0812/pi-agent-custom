@@ -672,6 +672,16 @@ export class ControlPlaneRepository {
     );
   }
 
+  /** 把会话指到同 agent 的更新版本（PA skill 升级用）；调用方保证版本属于同一 agent。 */
+  async updateSessionAgentVersion(sessionId: string, agentVersion: number): Promise<void> {
+    await this.db.run(
+      `UPDATE sessions SET agent_version = ?, updated_at = ? WHERE id = ?`,
+      agentVersion,
+      Date.now(),
+      sessionId,
+    );
+  }
+
   async updateSessionUsage(sessionId: string, usage: Record<string, unknown>): Promise<void> {
     await this.db.run(
       `UPDATE sessions SET usage_json = ?, updated_at = ? WHERE id = ?`,

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { SSEFrame } from "../api/sse";
 import type { PersistedEventRecord, SandboxStatus, SessionStatus } from "../api/types";
 
-export type NavTab = "workbench" | "environments" | "agents" | "usage";
+export type NavTab = "home" | "archive" | "matter" | "agent";
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 export interface SessionStreamState {
@@ -51,7 +51,7 @@ interface AppStore {
 }
 
 export const useAppStore = create<AppStore>((set) => ({
-  activeTab: "workbench",
+  activeTab: "home",
   activeSessionId: null,
   showWorkspacePanel: true,
   authModalOpen: false,

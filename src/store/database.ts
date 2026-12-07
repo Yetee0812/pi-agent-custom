@@ -5,6 +5,7 @@ import {
   type NodeSqliteDatabaseOptions,
 } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { MEMORY_ALTERS, MEMORY_DDL } from "../memory/ddl.js";
 
 export interface SharedSqliteBundle {
   db: NodeSqliteDatabase;
@@ -197,6 +198,15 @@ export async function openSharedSqlite(
     ...options,
   });
   await db.exec(CONTROL_PLANE_DDL);
+  await db.exec(MEMORY_DDL);
+  for (const sql of MEMORY_ALTERS) {
+    try {
+      await db.exec(sql);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name/i.test(msg)) throw err;
+    }
+  }
   const piStorage = await SqliteStorage.open(db as SqliteDatabase, { prefix: "pi_" });
 
   return {

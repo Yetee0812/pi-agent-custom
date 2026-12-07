@@ -4,6 +4,8 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
+import { createHealthRoutes } from "../memory/routes-health.js";
+import { createMemoryRoutes } from "../memory/routes.js";
 import { DomainError, type HarnessRuntimeService } from "../runtime/service.js";
 import { listWorkspaceTree, readWorkspaceFile, WorkspacePathError } from "../runtime/workspace.js";
 import type { SessionStatus } from "../store/types.js";
@@ -247,6 +249,35 @@ export function createHttpApp(service: HarnessRuntimeService): Hono {
       );
     }
     await next();
+  });
+
+  // ==================== Memory (F1/F2) ====================
+  app.route("/v1/memory", createMemoryRoutes(service.memory));
+app.route("/v1/memory", createHealthRoutes(service.memory, service.reportExtractor));
+
+  // PA 健康对话：创建/复用绑定成员+事项的 Agent 会话（对话走 /v1/sessions/:id/events + SSE）
+  const MemoryAgentSessionBody = z.object({
+    operator_id: z.string().min(1),
+    family_id: z.string().min(1),
+    member_id: z.string().min(1),
+    matter_id: z.string().min(1).nullable().optional(),
+    force_new: z.boolean().optional(),
+  });
+  app.post("/v1/memory/agent/sessions", async (c) => {
+    const body = MemoryAgentSessionBody.parse(await c.req.json());
+    return c.json(await service.createMemorySession(body), 201);
+  });
+  app.get("/v1/memory/agent/sessions", async (c) => {
+    const query = z.object({
+      operator_id: z.string().min(1),
+      family_id: z.string().min(1),
+      member_id: z.string().min(1),
+    }).parse({
+      operator_id: c.req.query("operator_id") ?? "",
+      family_id: c.req.query("family_id") ?? "",
+      member_id: c.req.query("member_id") ?? "",
+    });
+    return c.json(await service.listMemorySessions(query));
   });
 
   // ==================== Environments ====================
